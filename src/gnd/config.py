@@ -1,0 +1,153 @@
+import re
+from pathlib import Path, PurePosixPath
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+
+ROOT = Path(__file__).resolve().parents[2]
+BOARD_ID = r"[a-z0-9][a-z0-9-]*"
+RecipeId = Literal["mcu-cortex-m", "linux-soc-ssh", "jtag-generic"]
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class SerialConfig(Model):
+    port: str = Field(min_length=1)
+    baudrate: int = Field(gt=0)
+    timeout_s: float = Field(gt=0, le=0.25)
+
+
+class RuntimeConfig(Model):
+    python_executable: Path
+    http_port: int = Field(ge=1, le=65535)
+    mirror_port: int = Field(ge=1, le=65535)
+
+
+class Toolchain(Model):
+    arm_none_eabi_gcc: Path
+    cmake: Path
+    ninja: Path
+
+
+class ProbeConfig(Model):
+    backend: Literal["pyocd", "stm32-cli"]
+    uid: str
+    target: str
+    frequency_hz: int = Field(gt=0)
+    reset_type: Literal["hw", "sysresetreq"]
+    pack_version: str
+    pack_path: Path | None = None
+    cli_path: Path | None = None
+
+
+class SSHConfig(Model):
+    alias: str = Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$")
+    host: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_:][a-zA-Z0-9_.:%-]*$")
+    port: int = Field(default=22, ge=1, le=65535)
+    known_hosts: Path | None = None
+    cross_compiler: Path | None = None
+    remote_root: str = "/tmp/gnd-hil"
+    multiplex: bool | None = None
+    connect_timeout_s: float = Field(default=1, gt=0, le=2)
+
+    @field_validator("alias")
+    @classmethod
+    def validate_ssh_alias(cls, value: str) -> str:
+        if value.isdecimal():
+            raise ValueError("expected an SSH config alias")
+        return value
+
+    @field_validator("remote_root")
+    @classmethod
+    def absolute_remote_root(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+            raise ValueError("expected an absolute POSIX directory below /")
+        return value
+
+
+class BoardBinding(Model):
+    probe_uid: str | None = Field(default=None, min_length=1)
+    usb_serial: str | None = Field(default=None, min_length=1)
+    usb_location: str | None = Field(default=None, min_length=1)
+    usb_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
+
+
+class DiscoveryToolConfig(Model):
+    openocd: Path | None = None
+    stm32_programmer: Path | None = None
+    probe_rs: Path | None = None
+    ssh: Path | None = None
+
+
+class BoardConfig(Model):
+    recipe: RecipeId = "mcu-cortex-m"
+    profile: str | None = None
+    serial: SerialConfig | None = None
+    toolchain: Toolchain | None = None
+    probe: ProbeConfig | None = None
+    ssh: SSHConfig | None = None
+    binding: BoardBinding = Field(default_factory=BoardBinding)
+
+    @model_validator(mode="after")
+    def validate_probe_binding(self):
+        if self.probe and self.binding.probe_uid and self.probe.uid.casefold() != self.binding.probe_uid.casefold():
+            raise ValueError("board binding and transport probe UID must match")
+        return self
+
+
+class Config(BoardConfig):
+    board: str = Field(pattern=rf"^{BOARD_ID}$")
+    runtime: RuntimeConfig
+    boards: dict[str, BoardConfig] = Field(default_factory=dict)
+    tools: DiscoveryToolConfig = Field(default_factory=DiscoveryToolConfig)
+    _root: Path = PrivateAttr(default=ROOT)
+    _primary: tuple[str, BoardConfig] | None = PrivateAttr(default=None)
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
+    def board_ids(self) -> tuple[str, ...]:
+        primary_id = self._primary[0] if self._primary else self.board
+        return tuple(dict.fromkeys((self.board, primary_id, *self.boards)))
+
+    @model_validator(mode="after")
+    def validate_bindings(self):
+        if any(not re.fullmatch(BOARD_ID, board) for board in self.boards):
+            raise ValueError("invalid board name")
+        if self.runtime.http_port == self.runtime.mirror_port:
+            raise ValueError("IPC and mirror ports must be distinct")
+        return self
+
+    def for_board(self, board_id: str | None = None) -> "Config":
+        board_id = self.board if board_id is None else board_id
+        if self._primary is not None and board_id == self.board:
+            return self
+        primary = self._primary
+        if primary is None:
+            fields = self.model_dump(include=set(BoardConfig.model_fields))
+            if self.board in self.boards:
+                fields.update(self.boards[self.board].model_dump(exclude_unset=True))
+            primary = (self.board, BoardConfig.model_validate(fields))
+        if board_id == primary[0]:
+            selected = primary[1]
+        elif board_id in self.boards:
+            selected = self.boards[board_id]
+        else:
+            raise ValueError(f"unknown configured board: {board_id}")
+        fields = {name: getattr(selected, name) for name in BoardConfig.model_fields}
+        view = self.model_copy(update={**fields, "board": board_id})
+        view._primary = primary
+        return view
+
+
+def load_config(path: Path = ROOT / "config.yaml") -> Config:
+    path = path.resolve()
+    config = Config.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    config._root = path.parent
+    return config.for_board()

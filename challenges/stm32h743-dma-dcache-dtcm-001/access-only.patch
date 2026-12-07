@@ -1,0 +1,10 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -5,6 +5,6 @@
+ #define REG32(address) (*(volatile uint32_t *)(uintptr_t)(address))
+ 
+ #define DMA_TX_ADDRESS 0x24001000UL
+-#define DMA_RX_ADDRESS 0x20002000UL
++#define DMA_RX_ADDRESS 0x24001400UL
+ #define DMA_BYTES 1024U
+ #define CACHE_LINE_BYTES 32U

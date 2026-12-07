@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["task_id", "run_id", "mode", "reward", "session_id", "physical"],
+  "additionalProperties": false,
+  "properties": {
+    "task_id": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "mode": {"enum": ["nop", "oracle", "agent"]},
+    "reward": {"enum": [0, 1]},
+    "session_id": {"type": "string", "minLength": 1},
+    "physical": {"const": true}
+  }
+}

@@ -1,0 +1,27 @@
+# Copy to config.yaml and replace the placeholders with local bench values.
+board: stm32h743vgt6
+recipe: mcu-cortex-m
+profile: pc13
+# Optionally bind the USB UART using the fingerprint reported by gnd scan.
+# binding:
+#   usb_fingerprint: "<UART_FINGERPRINT>"
+serial:
+  port: "<UART_PORT>"
+  baudrate: 115200
+  timeout_s: 0.02
+runtime:
+  python_executable: "<PATH_TO_PYTHON>"
+  http_port: 18765
+  mirror_port: 7777
+toolchain:
+  arm_none_eabi_gcc: "<PATH_TO_ARM_GCC>"
+  cmake: "<PATH_TO_CMAKE>"
+  ninja: "<PATH_TO_NINJA>"
+probe:
+  backend: pyocd
+  uid: "<ST_LINK_UID>"
+  target: stm32h743vgtx
+  frequency_hz: 1000000
+  reset_type: sysresetreq
+  pack_version: "4.1.3"
+  pack_path: null

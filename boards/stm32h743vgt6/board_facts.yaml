@@ -1,0 +1,52 @@
+schema_version: 2
+mcu: STM32H743VGT6
+target: stm32h743vgtx
+architecture: cortex-m7
+probe_interface: swd
+clock_hz: 64000000
+protected_pins: [PA13, PA14]
+forbidden_writes: [PWR_CR3]
+memory:
+  flash: {base: 0x08000000, size: 1048576}
+  dtcm: {base: 0x20000000, size: 131072}
+  axi_sram: {base: 0x24000000, size: 524288}
+  d2_sram: {base: 0x30000000, size: 294912}
+registers:
+  RCC_AHB4ENR: 0x580244E0
+  GPIOC_MODER: 0x58020800
+  GPIOC_IDR: 0x58020810
+  TIM6_CR1: 0x40001000
+  TIM6_PSC: 0x40001028
+  TIM6_ARR: 0x4000102C
+profiles:
+  pc13:
+    pin: PC13
+    bit: 13
+    input_register: GPIOC_IDR
+    irq: 54
+    uart: USART1
+    uart_tx: PA9
+    uart_rx: PA10
+    frequencies: [1, 2, 5, 10, 15, 20]
+    error_limit_pct: 3.0
+    settle_s: 0.1
+    min_sample_rate_hz: 100
+timing:
+  boot_timeout_s: 6
+  uart_read_timeout_s: 0.02
+  settle_s: 0.1
+  min_sample_rate_hz: 100
+tools:
+  pyocd: '0.46.x'
+  cmsis_pack: 'Keil.STM32H7xx_DFP 4.1.3'
+  compiler: 'arm-none-eabi-gcc'
+  cmake: 'CMake'
+  ninja: 'Ninja'
+safety:
+  mass_erase_allowed: false
+  option_bytes_write_allowed: false
+  fuse_programming_allowed: false
+  notes:
+    - Preserve SWD access on PA13 and PA14.
+    - Do not write PWR_CR3.
+    - Keep USART1 capture running before flash or reset and through boot.

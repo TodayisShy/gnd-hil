@@ -1,0 +1,9 @@
+{
+  "ab": {
+    "raw_cli": {"reward": 0, "tool_calls": 25, "response_bytes": 72278},
+    "gnd_mcp": {"reward": 1, "tool_calls": 14, "response_bytes": 29971}
+  },
+  "uart_script": {"commands": 50, "confirmed": 50, "duration_ms": 1534.377, "disconnects": 0},
+  "six_commands_ms": {"individual_uart": 164.454, "swd_mailbox_batch": 79.390},
+  "pc13_inter_point_gap_s": {"prototype": 15.465, "resident_session": 1.339}
+}

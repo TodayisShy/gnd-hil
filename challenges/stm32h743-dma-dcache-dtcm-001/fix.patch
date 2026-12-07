@@ -1,0 +1,40 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -5,7 +5,7 @@
+ #define REG32(address) (*(volatile uint32_t *)(uintptr_t)(address))
+ 
+ #define DMA_TX_ADDRESS 0x24001000UL
+-#define DMA_RX_ADDRESS 0x20002000UL
++#define DMA_RX_ADDRESS 0x24001400UL
+ #define DMA_BYTES 1024U
+ #define CACHE_LINE_BYTES 32U
+ 
+@@ -30,6 +30,8 @@
+ #define SCB_CCSIDR REG32(0xE000ED80UL)
+ #define SCB_CSSELR REG32(0xE000ED84UL)
+ #define SCB_DCISW REG32(0xE000EF60UL)
++#define SCB_DCCMVAC REG32(0xE000EF68UL)
++#define SCB_DCIMVAC REG32(0xE000EF5CUL)
+ #define SCB_CCR_DC (1UL << 16)
+ #define MPU_RNR REG32(0xE000ED98UL)
+ #define MPU_RBAR REG32(0xE000ED9CUL)
+@@ -188,6 +190,19 @@
+         tx[i] = (uint8_t)((i * 73U) ^ (i >> 2) ^ 0xA5U);
+     }
++    /* Publish the CPU-written source to SRAM before DMA reads it. */
++    dsb();
++    for (uint32_t i = 0; i < DMA_BYTES; i += CACHE_LINE_BYTES) {
++        SCB_DCCMVAC = DMA_TX_ADDRESS + i;
++    }
++    dsb();
+     dma_copy();
++    /* Discard the cached destination so the CPU reads DMA's writes. */
++    if ((DMA1_LISR & DMA_S0_TCIF) != 0U) {
++        for (uint32_t i = 0; i < DMA_BYTES; i += CACHE_LINE_BYTES) {
++            SCB_DCIMVAC = DMA_RX_ADDRESS + i;
++        }
++        dsb();
++    }
+ 
+     CPU_WITNESS_CRC32 = cpu_crc32(rx);
+     dsb();

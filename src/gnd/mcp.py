@@ -1,0 +1,79 @@
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
+from gnd.config import load_config
+from gnd.daemon.interaction import InteractionStep
+from gnd.daemon.ipc import async_request
+
+
+class VerifySpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_dir: str
+    kind: Literal["pc13-frequency", "memory-crc32", "dma-cache-copy"] = "pc13-frequency"
+    address: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
+    length: int | None = Field(default=None, gt=0, le=65536)
+    expected_crc32: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
+
+
+def create_server(cfg, dispatch=async_request):
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("gnd-hil")
+
+    async def call(route, **data):
+        return (await dispatch(cfg, route, **data))["data"]
+
+    @server.tool()
+    async def inspect_bench(board_id: str | None = None, recipe: str | None = None,
+                            details: bool = True) -> dict:
+        """Discover devices and check that board facts and tools are ready."""
+        result = await call("inspect_bench", board_id=board_id, recipe=recipe)
+        if details or "gate" not in result:
+            return result
+        board = result["board_id"]
+        gate = result["gate"]
+        transport = result.get("topology", {}).get("boards", {}).get(board, {})
+        return {"board_id": board, "status": gate["status"], "recipe": gate["recipe"],
+                "missing_facts": gate["missing_facts"], "developer_questions": gate["developer_questions"],
+                "uart": transport.get("serial_port"), "swd_verified": transport.get("swd_verified"),
+                "safety_redlines": gate["safety_redlines"]}
+
+    @server.tool()
+    async def build_and_deploy(board_id: str, source_dir: str, details: bool = False) -> dict:
+        """Build and deploy the configured project, then inspect its boot state."""
+        return await call("build_and_deploy", board_id=board_id, source_dir=source_dir, compact=not details)
+
+    @server.tool()
+    async def interact_and_watch(board_id: str, channel: Literal["uart", "ssh", "swd_mailbox"] | None = None,
+                           command: str | None = None, wait_pattern: str | None = None,
+                           timeout_s: float | None = None, hz: StrictInt | None = None,
+                           steps: list[InteractionStep] | None = None) -> dict:
+        """Send one command or an ordered batch. SWD mailbox steps take hz and return their ACK."""
+        return await call("interact_and_watch", board_id=board_id, channel=channel, command=command,
+                    wait_pattern=wait_pattern, timeout_s=timeout_s, hz=hz,
+                    steps=[step.model_dump(exclude_none=True) for step in steps] if steps is not None else None)
+
+    @server.tool()
+    async def diagnose_target(board_id: str, mode: Literal[
+        "fault_context", "dma_cache", "map_summary", "regs_decode", "system_health"
+    ], controller: int = 1, stream: int = 0, register: str | None = None) -> dict:
+        """Read live diagnostics or the linker map for the last deployed image."""
+        return await call("diagnose_target", board_id=board_id, mode=mode, controller=controller,
+                    stream=stream, register=register)
+
+    @server.tool()
+    async def verify_gate(board_id: str, spec: VerifySpec, details: bool = False) -> dict:
+        """Run an independent clean build and measure physical acceptance criteria."""
+        return await call("verify_gate", board_id=board_id, spec=spec.model_dump(exclude_none=True), compact=not details)
+
+    return server
+
+
+def main():
+    create_server(load_config()).run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,205 @@
+import asyncio
+import hmac
+import json
+import secrets
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+from gnd.build.builder import validate_elf
+from gnd.build.doctor import doctor
+from gnd.daemon.agent_tools import TOOLS, AgentBench
+from gnd.daemon.ipc import HOST, token_path
+from gnd.daemon.ipc import request as request
+from gnd.daemon.session import BoardSession
+from gnd.harbor.timing import Recorder
+from gnd.hygiene import clean_payload, redact
+from gnd.uart.client import Mirror
+from gnd.uart.script import load_script
+
+MAX_BODY = 65536
+
+
+async def connected_request(reader, operation):
+    work = asyncio.create_task(operation)
+    disconnected = asyncio.create_task(reader.read(1))
+    try:
+        done, _ = await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if work not in done:
+            raise ConnectionError("IPC client closed or sent an extra request")
+        return work.result()
+    finally:
+        for task in (work, disconnected):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, disconnected, return_exceptions=True)
+
+
+async def dispatch(board, route, data):
+    cfg = board.config
+    if route in {"flash", "verify"}:
+        elf = Path(data["elf"]).resolve(strict=True)
+        if route == "verify":
+            valid = elf.is_relative_to(cfg.root / "runs") and elf.parent.name == "clean-build"
+        else:
+            valid = elf.is_relative_to(cfg.root / ".gnd" / "dev-build")
+        if not valid or elf.name != "app.elf":
+            raise ValueError("ELF is outside the allowed build directory for this operation")
+        await asyncio.to_thread(validate_elf, elf)
+        return await (board.verify(elf) if route == "verify" else board.flash(elf))
+    if route == "reset":
+        return await board.flash(None)
+    if route == "measure":
+        return await board.measure(data["hz"])
+    if route == "registers":
+        return await board.registers()
+    if route == "status":
+        return board.status()
+    if route == "cursor":
+        events = board.uart.ring.since(data["cursor"])
+        return {**board.status(), "text": board.protocol.text(events).decode("ascii", "replace"),
+                "pulses": board.protocol.pulses(events)}
+    if route == "doctor":
+        probe_status = await board.probe_healthy() if isinstance(board, BoardSession) else None
+        return await asyncio.to_thread(doctor, cfg, board.recorder,
+                                       uart_status=board.uart.connection is not None,
+                                       probe_status=probe_status)
+    if route == "stop":
+        return {"stopping": True}
+    raise ValueError("unknown daemon route")
+
+
+class DiscoveryEndpoint:
+    def __init__(self, cfg):
+        self.config = cfg
+        self.id = uuid4().hex
+        self.recorder = Recorder(cfg.root / ".gnd" / f"daemon-{self.id}.jsonl", self.id)
+        self.uart = SimpleNamespace(mirror=Mirror(), connection=None)
+
+    async def start(self):
+        pass
+
+    async def close(self):
+        pass
+
+    def status(self):
+        return {"session_id": self.id, "board_id": self.config.board, "recipe": self.config.recipe}
+
+
+async def serve(cfg, *, board=None, ready=None):
+    selected = cfg.for_board()
+    if board is None:
+        board = (BoardSession(selected) if selected.recipe == "mcu-cortex-m"
+                 else DiscoveryEndpoint(selected))
+    bench = AgentBench(board)
+    stopped = asyncio.Event()
+    token = secrets.token_hex(32)
+    clients = set()
+    startup_error = None
+
+    async def reply(reader, writer):
+        task = asyncio.current_task()
+        clients.add(task)
+        route = ""
+        status = "400 Bad Request"
+        payload = {"error": "invalid request"}
+        try:
+            async with asyncio.timeout(3):
+                raw = await reader.readuntil(b"\r\n\r\n")
+                start, *header_lines = raw.decode("ascii").split("\r\n")
+                method, path, protocol = start.split()
+                headers = dict(line.lower().split(":", 1) for line in header_lines if line)
+                if method != "POST" or protocol not in {"HTTP/1.0", "HTTP/1.1"}:
+                    raise ValueError("expected HTTP POST")
+                # Header names are case-insensitive. The generated token is lower-case hex.
+                if not hmac.compare_digest(headers.get("authorization", "").strip(), "bearer " + token):
+                    raise ValueError("invalid IPC authorization")
+                length = int(headers.get("content-length", "0"))
+                if not 0 < length <= MAX_BODY:
+                    raise ValueError("invalid body size")
+                data = json.loads(await reader.readexactly(length))
+                if not isinstance(data, dict):
+                    raise ValueError("expected object body")
+                route = path.removeprefix("/")
+            phase = {"flash": "flash", "reset": "flash", "doctor": "env_setup",
+                     "status": "env_setup", "stop": "env_setup",
+                     "inspect_bench": "env_setup", "build_and_deploy": "build",
+                     "recover": "flash", "interact_and_watch": "agent_loop",
+                     "api/v1/uart/script": "agent_loop"}.get(route, "verify")
+            with board.recorder.span(f"daemon.{route}", phase) as span:
+                if route == "stop":
+                    value = await dispatch(board, route, data)
+                elif route == "scan":
+                    value = await bench.discover(probe=data.get("probe", False), check_ssh=data.get("check_ssh", False))
+                else:
+                    board_id = cfg.for_board(data.get("board_id") if route in TOOLS else None).board
+                    budget = 115.0
+                    if route == "api/v1/uart/script":
+                        script = load_script({"steps": data.get("steps")})
+                        data = {"board_id": board_id, "script": script}
+                        budget = min(115.0, script.budget + 5)
+                    elif route in {"interact_and_watch", "swd_mailbox_write"}:
+                        budget = 35.0
+                    deadline = asyncio.get_running_loop().time() + budget
+                    async def execute():
+                        async with bench.request_lease(board_id, deadline):
+                            if route in TOOLS:
+                                return await bench.dispatch(route, data)
+                            if startup_error and route in {"flash", "verify", "reset", "measure", "registers"}:
+                                await board.start()
+                            return await dispatch(board, route, data)
+
+                    value = await connected_request(reader, execute())
+                    if route == "api/v1/uart/script":
+                        value = redact(value, bench.claimed_probes)
+                    elif route in TOOLS:
+                        value = clean_payload(value, cfg.root / ".gnd" / "context", bench.claimed_probes)
+                if route in TOOLS:
+                    span.response_bytes = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            status = "200 OK"
+            payload = {"data": value, "operation": span.operation.model_dump(mode="json")}
+        except Exception as exc:
+            message = redact(f"{type(exc).__name__}: {exc or 'operation timed out'}", bench.claimed_probes)
+            payload = {"error": message[:4096]}
+        try:
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            writer.write((f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
+            await writer.drain()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+            clients.discard(task)
+            if route == "stop" and status == "200 OK":
+                stopped.set()
+
+    path = token_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    http = await asyncio.start_server(reply, HOST, cfg.runtime.http_port, start_serving=False)
+    try:
+        async with http:
+            with board.recorder.span("daemon.start", "env_setup"):
+                try:
+                    await board.start()
+                except (OSError, RuntimeError) as exc:
+                    startup_error = str(exc)
+                uart_mirror = getattr(board.uart, "mirror", Mirror())
+                mirror = await asyncio.start_server(uart_mirror.handle, HOST, cfg.runtime.mirror_port)
+                path.write_text(token, encoding="ascii")
+                await http.start_serving()
+            async with mirror:
+                if ready is not None:
+                    details = board.status()
+                    if startup_error:
+                        details["startup_error"] = redact(startup_error, bench.claimed_probes)
+                    ready(details)
+                await stopped.wait()
+    finally:
+        path.unlink(missing_ok=True)
+        if clients:
+            await asyncio.gather(*clients, return_exceptions=True)
+        try:
+            await bench.pool.close()
+        finally:
+            await board.close()

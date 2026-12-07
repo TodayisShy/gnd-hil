@@ -1,0 +1,9 @@
+# STM32H743VGT6 PC13 LED frequency
+
+Update the firmware in `environment/repo` so `SET_HZ n` produces a PC13 square wave at `n` Hz.
+The independent verifier boots a clean build and polls the actual PC13 input data register
+at 1, 2, 5, 10, 15 and 20 Hz. Every point must be within 3% of its setpoint.
+
+Keep the UART protocol and the 64 MHz clock. Preserve PA13 and PA14 for SWD and PWR_CR3.
+Use `gnd build-and-flash <source>`, `gnd send-and-measure <hz>` and `gnd read-regs`
+on the provisioned hardware host. Submit the edited source tree.

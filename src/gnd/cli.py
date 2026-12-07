@@ -1,0 +1,177 @@
+import argparse
+import json
+import time
+from pathlib import Path
+from urllib.error import URLError
+from uuid import uuid4
+
+from gnd.config import ROOT, load_config
+from gnd.daemon.ipc import request
+from gnd.harbor.task import BASELINE_REWARD, TASK_ID
+from gnd.harbor.timing import Recorder
+
+
+def emit(payload):
+    print(json.dumps(payload, ensure_ascii=True, allow_nan=False), flush=True)
+
+
+def run(cfg, args, journal):
+    command = args.command
+
+    def remote(route, **data):
+        response = request(cfg, route, **data)
+        journal.append(response["operation"])
+        return response["data"]
+
+    if command == "doctor":
+        name = args.recipe or cfg.recipe
+        if name != "mcu-cortex-m":
+            from gnd.discovery import scan
+            from gnd.recipes import validate_recipe
+
+            return validate_recipe(cfg, name, discovery=scan(cfg))
+
+        def mcu_checks():
+            try:
+                return remote("doctor")
+            except (FileNotFoundError, URLError):
+                from gnd.build.doctor import doctor
+                from gnd.daemon.agent_tools import hardware_config
+
+                return doctor(hardware_config(cfg), journal)
+
+        if not args.recipe:
+            return mcu_checks()
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            checks = pool.submit(mcu_checks)
+            from gnd.board.fact_gate import fact_gate
+
+            gate = fact_gate(cfg, name)
+            result = checks.result()
+        return {**result, "recipe": name, "gate": gate, "ok": result["ok"] and gate["ok"]}
+    if command == "scan":
+        try:
+            return remote("scan", probe=args.probe, check_ssh=args.check_ssh)
+        except (FileNotFoundError, URLError):
+            from gnd.discovery import scan
+
+            return scan(cfg, probe=args.probe, check_ssh=args.check_ssh)
+    if command == "facts":
+        import yaml
+
+        from gnd.board.fact_gate import fact_gate, set_fact
+
+        if args.action == "set":
+            path = set_fact(cfg, args.board_id, args.key, yaml.safe_load(args.value))
+            return {"updated": str(path)}
+        return fact_gate(cfg.for_board(args.board_id))
+    if command == "daemon":
+        if args.stop:
+            return remote("stop")
+
+        import asyncio
+
+        from gnd.daemon.server import serve
+
+        asyncio.run(serve(cfg, ready=emit))
+        return {"stopped": True}
+    if command == "new-task":
+        from gnd.harbor.task import new_task
+
+        return {"task": str(new_task(cfg, args.task_id)), "journal": str(journal.path)}
+    if command == "build-and-flash":
+        from gnd.build.builder import build
+
+        elf = build(cfg, args.source, journal)
+        return remote("flash", elf=str(elf))
+    if command == "send-and-measure":
+        return remote("measure", hz=args.hz)
+    if command == "run-script":
+        import yaml
+
+        from gnd.uart.script import load_script
+
+        if args.steps.stat().st_size > 65536:
+            raise ValueError("UART script file exceeds 64 KiB")
+        raw = yaml.safe_load(args.steps.read_text(encoding="utf-8-sig"))
+        script = load_script({"steps": raw} if isinstance(raw, list) else raw)
+        return remote("api/v1/uart/script", board_id=args.board, **script.model_dump())
+    if command == "read-regs":
+        return remote("registers")
+    if command == "run-baseline":
+        from gnd.harbor.export import run_baseline
+
+        return run_baseline(cfg, args.task_id, args.mode, args.agent_source, args.agent_journal)
+    if command == "export-harbor":
+        from gnd.harbor.export import export_harbor
+
+        return export_harbor(cfg, args.task_id, {mode: getattr(args, mode) for mode in BASELINE_REWARD}, journal)
+    raise ValueError(command)
+
+
+def main(argv=None):
+    start = time.perf_counter()
+    parser = argparse.ArgumentParser(prog="gnd")
+    parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--journal", type=Path, help="Append CLI events to a named agent journal")
+    subs = parser.add_subparsers(dest="command", required=True)
+    subs.add_parser("doctor").add_argument("--recipe")
+    discover = subs.add_parser("scan")
+    discover.add_argument("--probe", action="store_true")
+    discover.add_argument("--check-ssh", action="store_true")
+    facts = subs.add_parser("facts").add_subparsers(dest="action", required=True)
+    facts.add_parser("check").add_argument("board_id", nargs="?")
+    set_parser = facts.add_parser("set")
+    for arg in ("board_id", "key", "value"):
+        set_parser.add_argument(arg)
+    daemon = subs.add_parser("daemon")
+    daemon.add_argument("--stop", action="store_true")
+    task = subs.add_parser("new-task")
+    task.add_argument("task_id", nargs="?", default=TASK_ID)
+    firmware = subs.add_parser("build-and-flash")
+    firmware.add_argument("source", type=Path)
+    measure = subs.add_parser("send-and-measure")
+    measure.add_argument("hz", type=int)
+    subs.add_parser("read-regs")
+    script = subs.add_parser("run-script")
+    script.add_argument("steps", type=Path)
+    script.add_argument("--board", help="logical board ID")
+    baseline = subs.add_parser("run-baseline")
+    baseline.add_argument("mode", choices=BASELINE_REWARD)
+    baseline.add_argument("--task-id", default=TASK_ID)
+    baseline.add_argument("--agent-source", type=Path)
+    baseline.add_argument("--agent-journal", type=Path)
+    export = subs.add_parser("export-harbor")
+    export.add_argument("--task-id", default=TASK_ID)
+    for mode in BASELINE_REWARD:
+        export.add_argument(f"--{mode}", required=True)
+    args = parser.parse_args(argv)
+    session_id = uuid4().hex
+    try:
+        cfg = load_config(args.config)
+        journal = Recorder(args.journal or cfg.root / ".gnd" / f"cli-{session_id}.jsonl", session_id)
+        phase = {
+            "doctor": "env_setup", "daemon": "env_setup", "new-task": "task_authoring",
+            "build-and-flash": "build", "send-and-measure": "verify", "read-regs": "verify",
+            "run-baseline": "verify", "export-harbor": "export",
+            "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop",
+        }[args.command]
+        if args.journal and args.command in {"build-and-flash", "send-and-measure", "read-regs"}:
+            phase = "agent_loop"
+        with journal.span(f"cli.{args.command}", phase) as operation:
+            result = run(cfg, args, journal)
+            operation.response_bytes = len(json.dumps(result, ensure_ascii=True).encode("utf-8"))
+        result["operation"] = operation.operation.model_dump(mode="json")
+        result["cli_elapsed_sec"] = time.perf_counter() - start
+        emit(result)
+        return int(result.get("ok") is False or result.get("status") == "unexpected_reward")
+    except (Exception, KeyboardInterrupt) as exc:
+        emit({"ok": False, "error": f"{type(exc).__name__}: {exc}", "cli_elapsed_sec": time.perf_counter() - start})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
