@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import secrets
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -66,6 +67,10 @@ async def dispatch(board, route, data):
                                        probe_status=probe_status)
     if route == "stop":
         return {"stopping": True}
+    if route == "release_uart" and hasattr(board, "release_uart"):
+        return await board.release_uart()
+    if route == "acquire_uart" and hasattr(board, "acquire_uart"):
+        return await board.acquire_uart()
     raise ValueError("unknown daemon route")
 
 
@@ -96,6 +101,37 @@ async def serve(cfg, *, board=None, ready=None):
     token = secrets.token_hex(32)
     clients = set()
     startup_error = None
+    state_path = cfg.state_dir / "daemon-status.json"
+
+    def write_state(status, error=None):
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        summary = bench.status_summary()
+        if "boards" in summary:
+            current = summary.get("boards", {}).get(cfg.board, {})
+            uart_status = current.get("status")
+            uart_connected = uart_status == "connected"
+            uart_port = current.get("port")
+            lease_holder = current.get("lease_holder")
+            ssh_status = current.get("ssh_status")
+            last_error = current.get("last_error")
+        else:
+            current = summary
+            uart_connected = bool(current.get("uart_connected"))
+            uart_status = ("connected" if uart_connected else
+                           "disconnected" if current.get("uart_last_error") else "released")
+            uart_port = current.get("uart_port")
+            lease_holder = current.get("lease_holder")
+            ssh_status = current.get("ssh_status")
+            last_error = current.get("uart_last_error") or current.get("last_error")
+        state_path.write_text(json.dumps({
+            "status": status, "pid": os.getpid(), "config_path": str(cfg.config_path),
+            "board_id": cfg.board, "recipe": cfg.recipe,
+            "http_port": cfg.runtime.http_port, "mirror_port": cfg.runtime.mirror_port,
+            "uart_connected": uart_connected, "uart_status": uart_status,
+            "uart_port": uart_port, "lease_holder": lease_holder,
+            "ssh_status": ssh_status, "last_error": last_error,
+            "summary": summary, "error": error,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     async def reply(reader, writer):
         task = asyncio.current_task()
@@ -129,8 +165,21 @@ async def serve(cfg, *, board=None, ready=None):
             with board.recorder.span(f"daemon.{route}", phase) as span:
                 if route == "stop":
                     value = await dispatch(board, route, data)
+                elif route == "status":
+                    value = bench.status_summary(data.get("board_id"))
                 elif route == "scan":
                     value = await bench.discover(probe=data.get("probe", False), check_ssh=data.get("check_ssh", False))
+                elif route in {"release_uart", "acquire_uart"}:
+                    board_id = cfg.for_board(data.get("board_id")).board
+                    deadline = asyncio.get_running_loop().time() + 10
+                    holder = f"{route}:{uuid4().hex}"
+
+                    async def change_uart_lease():
+                        async with bench.request_lease(board_id, deadline, holder=holder):
+                            async with bench.device(board_id) as device:
+                                return await getattr(device, route)()
+
+                    value = await connected_request(reader, change_uart_lease())
                 else:
                     board_id = cfg.for_board(data.get("board_id") if route in TOOLS else None).board
                     budget = 115.0
@@ -141,8 +190,9 @@ async def serve(cfg, *, board=None, ready=None):
                     elif route in {"interact_and_watch", "swd_mailbox_write"}:
                         budget = 35.0
                     deadline = asyncio.get_running_loop().time() + budget
+                    holder = f"{route}:{uuid4().hex}"
                     async def execute():
-                        async with bench.request_lease(board_id, deadline):
+                        async with bench.request_lease(board_id, deadline, holder=holder):
                             if route in TOOLS:
                                 return await bench.dispatch(route, data)
                             if startup_error and route in {"flash", "verify", "reset", "measure", "registers"}:
@@ -194,12 +244,20 @@ async def serve(cfg, *, board=None, ready=None):
                     if startup_error:
                         details["startup_error"] = redact(startup_error, bench.claimed_probes)
                     ready(details)
+                write_state("running", startup_error)
                 await stopped.wait()
     finally:
-        path.unlink(missing_ok=True)
+        try:
+            if path.read_text(encoding="ascii").strip() == token:
+                path.unlink(missing_ok=True)
+        except (FileNotFoundError, OSError, UnicodeError):
+            pass
         if clients:
             await asyncio.gather(*clients, return_exceptions=True)
         try:
             await bench.pool.close()
         finally:
-            await board.close()
+            try:
+                await board.close()
+            finally:
+                write_state("stopped", startup_error)

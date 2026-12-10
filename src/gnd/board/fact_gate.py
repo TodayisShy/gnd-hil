@@ -125,7 +125,7 @@ def _fact_value(data: dict, field: str):
     return value
 
 
-def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None) -> list[str]:
+def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: str) -> list[str]:
     board = {} if discovery is None else discovery.get("boards", {}).get(cfg.board, {})
     tools = None if discovery is None else board.get("tools", discovery.get("tools", {}))
     missing = []
@@ -134,9 +134,13 @@ def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None) -> lis
         results = discover_tools(cfg, names=(tool,)) if tools is None else tools
         return bool(results.get(tool, {}).get("available"))
 
+    if mode not in {"readonly", "runtime", "build"}:
+        raise ValueError("fact gate mode must be readonly, runtime or build")
     if recipe.id != "jtag-generic":
         if not cfg.serial or board.get("serial_status") in {"missing", "ambiguous"}:
             missing.append("runtime.serial")
+    if mode == "readonly" and recipe.id.startswith("linux-soc"):
+        return missing
     if recipe.id == "mcu-cortex-m":
         if not cfg.probe or board.get("probe_status") in {"missing", "ambiguous"}:
             missing.append("runtime.probe")
@@ -155,8 +159,10 @@ def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None) -> lis
             missing.append("runtime.ssh")
         if not available("ssh"):
             missing.append("tools.ssh")
-        if not cfg.ssh or not cfg.ssh.cross_compiler or not cfg.ssh.cross_compiler.is_file():
+        if mode == "build" and (not cfg.ssh or not cfg.ssh.cross_compiler or not cfg.ssh.cross_compiler.is_file()):
             missing.append("runtime.ssh.cross_compiler")
+    elif recipe.id == "linux-soc-uart":
+        pass
     else:
         if not (cfg.binding.probe_uid or cfg.probe) or board.get("probe_status") in {"missing", "ambiguous"}:
             missing.append("runtime.probe")
@@ -173,7 +179,8 @@ def _question(field: str) -> dict:
     return {"field": field, "reason": reason, "how_to_check": how}
 
 
-def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | None = None) -> dict:
+def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | None = None,
+              mode: str = "runtime") -> dict:
     cfg = config.for_board()
     selected = get_recipe(recipe or cfg.recipe)
     path = facts_path(cfg)
@@ -192,13 +199,15 @@ def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | No
     data = facts.model_dump(mode="json", exclude_unset=True, exclude_none=True)
     missing = [field for field in selected.required_facts
                if _fact_value(data, field) is None or _fact_value(data, field) == {}]
+    if mode == "readonly" and selected.id.startswith("linux-soc"):
+        missing = []
     if selected.id == "mcu-cortex-m" and (not cfg.profile or cfg.profile not in facts.profiles):
         if "profiles" not in missing:
             missing.append("profiles")
     if selected.id == "jtag-generic" and facts.probe_interface not in {None, "jtag"}:
         missing.append("probe_interface")
     missing = list(dict.fromkeys([*missing, *(error["field"] for error in errors),
-                                  *_runtime_missing(cfg, selected, discovery)]))
+                                  *_runtime_missing(cfg, selected, discovery, mode)]))
     safety = facts.safety.model_dump(mode="json") if facts.safety else {}
     safety.update(protected_pins=list(facts.protected_pins or ()), forbidden_writes=list(facts.forbidden_writes or ()))
     return {"ok": not missing, "status": "READY" if not missing else "NEEDS_DEVELOPER_INPUT",

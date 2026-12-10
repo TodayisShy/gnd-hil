@@ -20,6 +20,7 @@ class _Board(Generic[T]):
     factory: Callable[[], T]
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     transport: T | None = None
+    last_error: str | None = None
 
 
 class TransportPool(Generic[T]):
@@ -44,12 +45,48 @@ class TransportPool(Generic[T]):
                 candidate = board.factory()
                 try:
                     await candidate.start()
-                except BaseException:
+                except BaseException as exc:
+                    board.last_error = f"{type(exc).__name__}: {exc}"
                     with suppress(Exception):
                         await candidate.close()
                     raise
                 board.transport = candidate
+                board.last_error = None
             yield board.transport
+
+    def snapshot(self) -> dict[str, dict]:
+        result = {}
+        for board_id, board in self._boards.items():
+            transport = board.transport
+            details = {}
+            has_status = False
+            if transport is not None:
+                status = getattr(transport, "status", None)
+                if callable(status):
+                    try:
+                        details = dict(status())
+                        has_status = True
+                    except Exception as exc:
+                        details = {"last_error": f"{type(exc).__name__}: {exc}"}
+            connected = details.get("uart_connected")
+            last_error = details.get("last_error") or details.get("uart_last_error") or board.last_error
+            if not has_status and transport is not None:
+                connected = getattr(transport, "connection", None) is not None
+                state = "connected" if connected else "unknown"
+            else:
+                state = "connected" if connected else ("disconnected" if last_error else "released")
+            ssh_ok = details.get("ssh_ok")
+            result[board_id] = {
+                "board_id": board_id,
+                "status": state,
+                "port": details.get("uart_port") or details.get("port"),
+                "ssh_status": ("connected" if ssh_ok is True else
+                               "disconnected" if ssh_ok is False else "unknown"),
+                "lease_holder": None,
+                "last_error": last_error,
+                "session_id": details.get("session_id"),
+            }
+        return result
 
     async def _close_board(self, board: _Board[T]) -> None:
         async with board.lock:

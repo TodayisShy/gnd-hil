@@ -11,6 +11,7 @@ from gnd.build.builder import build
 from gnd.build.doctor import doctor
 from gnd.daemon.locks import finish_in_thread
 from gnd.daemon.session import BoardSession
+from gnd.daemon.locks import HardwareLease
 from gnd.daemon.interaction import parse_steps
 from gnd.diagnostics import (
     addr2line_for_gcc,
@@ -23,6 +24,7 @@ from gnd.diagnostics.memory import region_for_span
 from gnd.diagnostics.fault import symbolize_fault_context
 from gnd.discovery import resolve_serial_port, scan
 from gnd.harbor.task import copy_verifier_sources
+from gnd.harbor.timing import Recorder
 from gnd.hygiene import compiler_diagnostics
 from gnd.probe.mailbox import prove_mailbox_symbol, swd_mailbox_write
 from gnd.transport.pool import TransportPool
@@ -35,6 +37,37 @@ from gnd.verify.dma_task import verify_dma_task
 
 TOOLS = {"inspect_bench", "build_and_deploy", "interact_and_watch", "diagnose_target",
          "verify_gate", "recover", "swd_mailbox_write", "api/v1/uart/script"}
+
+
+class UartOnlySession:
+    def __init__(self, config):
+        self.config = config
+        self.id = uuid4().hex
+        self.recorder = Recorder(config.root / ".gnd" / f"uart-{self.id}.jsonl", self.id)
+        self.uart = UartClient(config.serial, port_resolver=lambda: resolve_serial_port(config))
+        self.lease = HardwareLease()
+        self.bus = asyncio.Lock()
+        self._ssh_ok = False
+
+    async def start(self):
+        await self.uart.start()
+
+    async def close(self):
+        await self.uart.close()
+
+    async def release_uart(self):
+        await self.uart.close()
+        return self.status()
+
+    async def acquire_uart(self):
+        await self.uart.start()
+        return self.status()
+
+    def status(self):
+        return {"session_id": self.id, "board_id": self.config.board,
+                "uart_connected": self.uart.connection is not None,
+                "uart_port": self.uart.active_port, "uart_disconnections": self.uart.disconnections,
+                "uart_last_error": self.uart.last_error}
 
 
 def hardware_config(cfg):
@@ -64,12 +97,32 @@ class AgentBench:
         })
         self.build_lock = asyncio.Lock()
         self.requests = {board_id: asyncio.Lock() for board_id in self.cfg.board_ids}
+        self.lease_holders: dict[str, str] = {}
 
     @asynccontextmanager
-    async def request_lease(self, board_id, deadline):
+    async def request_lease(self, board_id, deadline, holder=None):
         # asyncio.Lock grants contended acquisitions in arrival order.
         async with asyncio.timeout_at(deadline), self.requests[board_id]:
-            yield
+            if holder is not None:
+                self.lease_holders[board_id] = holder
+            try:
+                yield
+            finally:
+                if holder is not None:
+                    self.lease_holders.pop(board_id, None)
+
+    def status_summary(self, board_id=None):
+        if self.primary_mcu and (board_id is None or board_id == self.cfg.board):
+            return self.primary.status()
+        boards = self.pool.snapshot()
+        for name, details in boards.items():
+            details["lease_holder"] = self.lease_holders.get(name)
+        if board_id is not None:
+            try:
+                return boards[board_id]
+            except KeyError as exc:
+                raise ValueError(f"unknown board: {board_id!r}") from exc
+        return {"boards": boards}
 
     def _make_transport(self, board_id):
         cfg = hardware_config(self.cfg.for_board(board_id))
@@ -81,7 +134,11 @@ class AgentBench:
             raise ValueError("configured probe is already bound to another board")
         if cfg.recipe == "linux-soc-ssh" and cfg.ssh:
             uart = UartClient(cfg.serial, port_resolver=lambda: resolve_serial_port(cfg))
-            device = SshAdapter.from_config(cfg.ssh, uart, artifact_root=self.artifacts)
+            known_hosts = cfg.ssh.known_hosts or cfg.root / ".gnd" / f"known_hosts_{board_id}"
+            device = SshAdapter.from_config(cfg.ssh.model_copy(update={"known_hosts": known_hosts}), uart,
+                                             artifact_root=self.artifacts)
+        elif cfg.recipe == "linux-soc-uart":
+            device = UartOnlySession(cfg)
         elif cfg.recipe == "mcu-cortex-m" and cfg.probe:
             device = BoardSession(cfg)
         else:
@@ -163,8 +220,8 @@ class AgentBench:
         if isinstance(device, SshAdapter):
             if any(step.channel == "swd_mailbox" for step in steps):
                 raise ValueError("this adapter does not support the SWD mailbox")
-            if any(step.channel == "uart" and step.command not in {"uname", "uptime", "free", "dmesg"}
-                   for step in steps):
+            if any(step.channel == "uart" and not SshAdapter.allowed_uart_command(
+                    step.command, ssh_reachable=device._ssh_ok is True) for step in steps):
                 raise ValueError("use an approved Linux console diagnostic command")
             return await self._interact_steps(device, steps, batch)
         if any(step.channel == "ssh" for step in steps):
@@ -374,6 +431,8 @@ class AgentBench:
         if not gate["ok"]:
             return gate
         async with self.device(cfg.board) as device:
+            if route in {"build_and_deploy", "verify_gate"} and not isinstance(device, (BoardSession, SshAdapter)):
+                raise ValueError(f"{route} is unavailable for the {cfg.recipe} recipe")
             if route == "build_and_deploy":
                 return await self._deploy(cfg, device, data)
             if route == "interact_and_watch":

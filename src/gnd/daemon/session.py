@@ -59,6 +59,16 @@ class BoardSession:
             self.connected = False
             await self.uart.close()
 
+    async def release_uart(self):
+        async with self.lifecycle, self.lease.write(), self.bus:
+            await self.uart.close()
+        return self.status()
+
+    async def acquire_uart(self):
+        async with self.lifecycle, self.lease.write(), self.bus:
+            await self.uart.start()
+        return self.status()
+
     async def _probe_call(self, func, *args, disconnect_on_error=True):
         await self._open()
         worker = asyncio.create_task(asyncio.to_thread(func, *args))

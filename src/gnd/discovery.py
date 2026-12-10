@@ -41,11 +41,15 @@ def _serial_fingerprint(port) -> str | None:
 
 
 def _serial_match(cfg: Config, ports) -> tuple[str, str | None]:
-    serial, location = cfg.binding.usb_serial, cfg.binding.usb_location
+    serial = cfg.binding.serial_number or cfg.binding.usb_serial
+    location = cfg.binding.location or cfg.binding.usb_location
     fingerprint = cfg.binding.usb_fingerprint
-    if serial or location or fingerprint:
+    vid, pid = cfg.binding.usb_vid, cfg.binding.usb_pid
+    if serial or location or fingerprint or vid is not None or pid is not None:
         matches = [item.device for item in ports
-                   if (not serial or (item.serial_number or "").casefold() == serial.casefold())
+                   if (vid is None or item.vid == vid)
+                   and (pid is None or item.pid == pid)
+                   and (not serial or (item.serial_number or "").casefold() == serial.casefold())
                    and (not location or (item.location or "").casefold() == location.casefold())
                    and (not fingerprint or _serial_fingerprint(item) == fingerprint)]
     elif cfg.serial:
@@ -59,7 +63,9 @@ def _serial_match(cfg: Config, ports) -> tuple[str, str | None]:
 
 def resolve_serial_port(config: Config, board_id: str | None = None) -> str | None:
     cfg = config.for_board(board_id)
-    if cfg.binding.usb_serial or cfg.binding.usb_location or cfg.binding.usb_fingerprint:
+    if (cfg.binding.serial_number or cfg.binding.usb_serial or cfg.binding.location
+            or cfg.binding.usb_location or cfg.binding.usb_fingerprint
+            or cfg.binding.usb_vid is not None or cfg.binding.usb_pid is not None):
         return _serial_match(cfg, _ports())[1]
     return cfg.serial.port if cfg.serial else None
 

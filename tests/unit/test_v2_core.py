@@ -89,7 +89,8 @@ def test_mcp_tools_have_board_aware_schemas_and_forward():
         server = create_server("fixture", dispatch)
         tools = {tool.name: tool.inputSchema for tool in await server.list_tools()}
         assert set(tools) == {
-            "inspect_bench", "build_and_deploy", "interact_and_watch", "diagnose_target", "verify_gate",
+                "inspect_bench", "build_and_deploy", "release_uart", "acquire_uart",
+                "interact_and_watch", "diagnose_target", "verify_gate",
         }
         assert tools["build_and_deploy"]["required"] == ["board_id", "source_dir"]
         assert tools["verify_gate"]["required"] == ["board_id", "spec"]

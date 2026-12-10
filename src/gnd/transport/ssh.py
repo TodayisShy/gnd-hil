@@ -26,6 +26,8 @@ _OPERATIONS = {
     "disk": ("df", "-Pk"),
     "system_health": ("sh", "-c", "uptime; cat /proc/meminfo; dmesg 2>&1 | tail -n 40"),
 }
+_UART_READONLY = {"uname", "uptime", "free", "dmesg"}
+_UART_BOOTSTRAP = _UART_READONLY | {"ip", "ifconfig", "dhclient", "udhcpc", "mount", "ping"}
 _PROCESS_OUTPUT_LIMIT = 65536
 _UART_OUTPUT_LIMIT = 4096
 
@@ -217,7 +219,7 @@ class SshAdapter:
         self.runner = runner
         self._options = [
             "BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
-            "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes",
+            "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "ProxyCommand=none",
             f"ConnectTimeout={math.ceil(connect_timeout_s)}",
         ]
         if known_hosts is not None:
@@ -238,6 +240,11 @@ class SshAdapter:
             remote_root=config.remote_root, multiplex=config.multiplex,
             connect_timeout_s=config.connect_timeout_s, **kwargs,
         )
+
+    @staticmethod
+    def allowed_uart_command(command: str, *, ssh_reachable: bool) -> bool:
+        command = command.strip().split(None, 1)[0] if command.strip() else ""
+        return command in (_UART_READONLY if ssh_reachable else _UART_BOOTSTRAP)
 
     def _argv(self, executable: str, *, master: bool = False) -> list[str]:
         options = [*self._options, f"ControlMaster={'yes' if master else 'no'}"]
@@ -284,6 +291,16 @@ class SshAdapter:
                     self._master_attempted = self._started = False
                     self._ssh_ok = None
                     await self.uart.close()
+
+    async def release_uart(self):
+        async with self._io_lock:
+            await self.uart.close()
+            return self.status()
+
+    async def acquire_uart(self):
+        async with self._io_lock:
+            await self.uart.start()
+            return self.status()
 
     async def _start_master(self, timeout: float) -> subprocess.CompletedProcess[str] | None:
         if self._socket_dir is None:
@@ -347,6 +364,8 @@ class SshAdapter:
             "alias": self.alias, "ssh_ok": self._ssh_ok,
             "multiplex": self.multiplex, "cursor": cursor,
             "uart_connected": self.uart.connection is not None,
+            "uart_port": getattr(self.uart, "active_port", None),
+            "uart_last_error": getattr(self.uart, "last_error", None),
             "uart_disconnections": generation, "boot_state": self._boot_state.value,
         }
 

@@ -1,10 +1,12 @@
 import asyncio
+import json
 import shutil
 import socket
+import threading
 from pathlib import Path
 
 from gnd.config import load_config
-from gnd.daemon.server import connected_request, request, serve
+from gnd.daemon.server import DiscoveryEndpoint, connected_request, request, serve
 from gnd.harbor.timing import Recorder
 from gnd.uart.client import Mirror
 
@@ -14,19 +16,23 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_http_service_status_and_stop(tmp_path):
     class Fixture:
         def __init__(self):
-            self.uart = type("Uart", (), {"mirror": Mirror()})()
+            self.uart = type("Uart", (), {"mirror": Mirror(), "connection": None})()
             self.config = cfg
             self.recorder = Recorder(tmp_path / "events.jsonl", "test-session")
             self.clients = 0
 
         async def start(self):
             self.clients += 1
+            self.uart.connection = object()
 
         async def close(self):
             self.clients -= 1
+            self.uart.connection = None
 
         def status(self):
-            return {"session_id": "test-session", "clients": self.clients}
+            return {"session_id": "test-session", "clients": self.clients,
+                    "uart_connected": self.uart.connection is not None,
+                    "uart_port": "FAKE-COM"}
 
     shutil.copyfile(ROOT / "config.yaml", tmp_path / "config.yaml")
     cfg = load_config(tmp_path / "config.yaml")
@@ -45,11 +51,17 @@ def test_http_service_status_and_stop(tmp_path):
             await asyncio.wait_for(ready.wait(), 3)
             first = await asyncio.to_thread(request, cfg, "status")
             second = await asyncio.to_thread(request, cfg, "status")
-            assert first["data"] == second["data"] == {"session_id": "test-session", "clients": 1}
+            assert first["data"] == second["data"] == {
+                "session_id": "test-session", "clients": 1,
+                "uart_connected": True, "uart_port": "FAKE-COM",
+            }
             assert first["operation"]["tool_call_id"] != second["operation"]["tool_call_id"]
             await asyncio.to_thread(request, cfg, "stop")
             await asyncio.wait_for(daemon, 3)
             assert fixture.clients == 0
+            persisted = json.loads((cfg.state_dir / "daemon-status.json").read_text(encoding="utf-8"))
+            assert persisted["uart_status"] == "released"
+            assert persisted["uart_port"] == "FAKE-COM"
         finally:
             daemon.cancel()
             await asyncio.gather(daemon, return_exceptions=True)
@@ -79,5 +91,86 @@ def test_disconnected_client_cannot_run_queued_operation():
             raise AssertionError("client disconnect must cancel the operation")
         lock.release()
         assert executed == []
+
+    asyncio.run(scenario())
+
+
+def test_linux_status_tracks_fake_uart_release_and_reacquire(tmp_path, monkeypatch):
+    shutil.copyfile(ROOT / "config.yaml", tmp_path / "config.yaml")
+    source = load_config(tmp_path / "config.yaml")
+    values = source.model_dump()
+    values.update({"recipe": "linux-soc-uart", "probe": None, "toolchain": None, "ssh": None})
+    cfg = type(source).model_validate(values)
+    cfg._root = tmp_path
+    cfg._config_path = tmp_path / "config.yaml"
+
+    class FakeTransport:
+        def __init__(self):
+            self.connected = False
+            self.port = "FAKE-UART"
+            self.last_error = None
+            self.release_started = threading.Event()
+            self.release_gate = threading.Event()
+
+        async def start(self):
+            self.connected = True
+
+        async def close(self):
+            self.connected = False
+
+        async def release_uart(self):
+            self.release_started.set()
+            await asyncio.to_thread(self.release_gate.wait, 3)
+            await self.close()
+            return self.status()
+
+        async def acquire_uart(self):
+            await self.start()
+            return self.status()
+
+        def status(self):
+            return {"uart_connected": self.connected, "uart_port": self.port,
+                    "last_error": self.last_error}
+
+    fake = FakeTransport()
+    monkeypatch.setattr("gnd.daemon.agent_tools.AgentBench._make_transport", lambda self, board_id: fake)
+    endpoint = DiscoveryEndpoint(cfg)
+
+    with socket.socket() as ipc, socket.socket() as mirror:
+        ipc.bind(("127.0.0.1", 0))
+        mirror.bind(("127.0.0.1", 0))
+        cfg = cfg.model_copy(update={"runtime": cfg.runtime.model_copy(update={
+            "http_port": ipc.getsockname()[1], "mirror_port": mirror.getsockname()[1],
+        })})
+        endpoint.config = cfg
+
+    async def scenario():
+        ready = asyncio.Event()
+        daemon = asyncio.create_task(serve(cfg, board=endpoint, ready=lambda _: ready.set()))
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            initial = (await asyncio.to_thread(request, cfg, "status"))["data"]
+            assert initial["boards"][cfg.board]["status"] == "released"
+            release = asyncio.create_task(asyncio.to_thread(
+                request, cfg, "release_uart", board_id=cfg.board))
+            assert await asyncio.to_thread(fake.release_started.wait, 3)
+            inflight = (await asyncio.to_thread(request, cfg, "status"))["data"]
+            assert inflight["boards"][cfg.board]["lease_holder"].startswith("release_uart:")
+            fake.release_gate.set()
+            await release
+            released = (await asyncio.to_thread(request, cfg, "status"))["data"]
+            assert released["boards"][cfg.board]["status"] == "released"
+            assert released["boards"][cfg.board]["port"] == "FAKE-UART"
+            await asyncio.to_thread(request, cfg, "acquire_uart", board_id=cfg.board)
+            connected = (await asyncio.to_thread(request, cfg, "status"))["data"]
+            assert connected["boards"][cfg.board]["status"] == "connected"
+            assert connected["boards"][cfg.board]["port"] == "FAKE-UART"
+            await asyncio.to_thread(request, cfg, "stop")
+            await asyncio.wait_for(daemon, 3)
+            persisted = json.loads((cfg.state_dir / "daemon-status.json").read_text(encoding="utf-8"))
+            assert persisted["summary"]["boards"][cfg.board]["status"] == "released"
+        finally:
+            daemon.cancel()
+            await asyncio.gather(daemon, return_exceptions=True)
 
     asyncio.run(scenario())

@@ -1,5 +1,6 @@
 # Copy to config.yaml and replace the placeholders with local bench values.
-board: stm32h743vgt6
+schema_version: 1
+board: mcu-board-01
 recipe: mcu-cortex-m
 profile: pc13
 # Optionally bind the USB UART using the fingerprint reported by gnd scan.
@@ -20,7 +21,7 @@ toolchain:
 probe:
   backend: pyocd
   uid: "<ST_LINK_UID>"
-  target: stm32h743vgtx
+  target: <MCU_TARGET>
   frequency_hz: 1000000
   reset_type: sysresetreq
   pack_version: "4.1.3"

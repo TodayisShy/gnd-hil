@@ -1,0 +1,16 @@
+schema_version: 2
+target: linux-board-01
+architecture: arm64
+serial_console: /dev/ttyUSB0
+deploy: ssh
+timing:
+  boot_timeout_s: 10
+  uart_read_timeout_s: 0.05
+tools:
+  ssh: openssh
+safety:
+  mass_erase_allowed: false
+  option_bytes_write_allowed: false
+  fuse_programming_allowed: false
+  notes:
+    - Replace placeholders in the external bench configuration.

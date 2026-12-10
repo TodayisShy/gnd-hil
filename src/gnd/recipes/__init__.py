@@ -21,6 +21,10 @@ RECIPES = MappingProxyType({
         "linux-soc-ssh", "ssh+uart",
         ("target", "architecture", "serial_console", "deploy", "timing", "tools", "safety"),
     ),
+    "linux-soc-uart": Recipe(
+        "linux-soc-uart", "uart",
+        ("target", "architecture", "serial_console", "timing", "tools", "safety"),
+    ),
     "jtag-generic": Recipe(
         "jtag-generic", "jtag",
         ("target", "probe_interface", "tools", "safety"),

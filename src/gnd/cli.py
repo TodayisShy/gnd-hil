@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.error import URLError
 from uuid import uuid4
 
-from gnd.config import ROOT, load_config
+from gnd.config import ConfigError, ROOT, load_config
 from gnd.daemon.ipc import request
 from gnd.harbor.task import BASELINE_REWARD, TASK_ID
 from gnd.harbor.timing import Recorder
@@ -69,8 +69,31 @@ def run(cfg, args, journal):
             return {"updated": str(path)}
         return fact_gate(cfg.for_board(args.board_id))
     if command == "daemon":
-        if args.stop:
+        action = "stop" if args.stop else (args.action or "start")
+        if action == "stop":
             return remote("stop")
+        if action == "status":
+            try:
+                return remote("status")
+            except (FileNotFoundError, URLError):
+                state = cfg.state_dir / "daemon-status.json"
+                return json.loads(state.read_text(encoding="utf-8")) if state.is_file() else {
+                    "status": "stopped", "config_path": str(cfg.config_path)}
+        if action == "logs":
+            logs = sorted(cfg.state_dir.glob("daemon-*.jsonl"), key=lambda path: path.stat().st_mtime)
+            path = logs[-1] if logs else None
+            return {"path": str(path) if path else None,
+                    "text": "" if path is None else "\n".join(path.read_text(encoding="utf-8").splitlines()[-100:])}
+        if action == "restart":
+            try:
+                remote("stop")
+            except (FileNotFoundError, URLError, OSError):
+                pass
+            from gnd.daemon.ipc import _daemon_ready
+
+            deadline = time.perf_counter() + 3
+            while _daemon_ready(cfg) and time.perf_counter() < deadline:
+                time.sleep(0.05)
 
         import asyncio
 
@@ -115,7 +138,7 @@ def run(cfg, args, journal):
 def main(argv=None):
     start = time.perf_counter()
     parser = argparse.ArgumentParser(prog="gnd")
-    parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--journal", type=Path, help="Append CLI events to a named agent journal")
     subs = parser.add_subparsers(dest="command", required=True)
     subs.add_parser("doctor").add_argument("--recipe")
@@ -128,6 +151,7 @@ def main(argv=None):
     for arg in ("board_id", "key", "value"):
         set_parser.add_argument(arg)
     daemon = subs.add_parser("daemon")
+    daemon.add_argument("action", choices=("start", "stop", "restart", "status", "logs"), nargs="?")
     daemon.add_argument("--stop", action="store_true")
     task = subs.add_parser("new-task")
     task.add_argument("task_id", nargs="?", default=TASK_ID)
@@ -168,6 +192,14 @@ def main(argv=None):
         result["cli_elapsed_sec"] = time.perf_counter() - start
         emit(result)
         return int(result.get("ok") is False or result.get("status") == "unexpected_reward")
+    except ConfigError as exc:
+        try:
+            payload = json.loads(str(exc))
+        except json.JSONDecodeError:
+            payload = {"error": str(exc), "expected_schema_snippet": exc.expected_schema_snippet}
+        payload.update(ok=False, cli_elapsed_sec=time.perf_counter() - start)
+        emit(payload)
+        return 1
     except (Exception, KeyboardInterrupt) as exc:
         emit({"ok": False, "error": f"{type(exc).__name__}: {exc}", "cli_elapsed_sec": time.perf_counter() - start})
         return 1

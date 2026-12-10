@@ -1,3 +1,5 @@
+import argparse
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -46,11 +48,21 @@ def create_server(cfg, dispatch=async_request):
         return await call("build_and_deploy", board_id=board_id, source_dir=source_dir, compact=not details)
 
     @server.tool()
+    async def release_uart(board_id: str) -> dict:
+        """Release the daemon's UART handle for an external terminal while keeping the daemon running."""
+        return await call("release_uart", board_id=board_id)
+
+    @server.tool()
+    async def acquire_uart(board_id: str) -> dict:
+        """Reacquire the configured UART handle after an external terminal is closed."""
+        return await call("acquire_uart", board_id=board_id)
+
+    @server.tool()
     async def interact_and_watch(board_id: str, channel: Literal["uart", "ssh", "swd_mailbox"] | None = None,
                            command: str | None = None, wait_pattern: str | None = None,
                            timeout_s: float | None = None, hz: StrictInt | None = None,
                            steps: list[InteractionStep] | None = None) -> dict:
-        """Send one command or an ordered batch. SWD mailbox steps take hz and return their ACK."""
+        """Submit ordered steps first, each with its own wait_pattern and timeout_s. UART handles boot and point diagnostics, while SSH handles batch loops. SWD mailbox steps take hz and return their ACK."""
         return await call("interact_and_watch", board_id=board_id, channel=channel, command=command,
                     wait_pattern=wait_pattern, timeout_s=timeout_s, hz=hz,
                     steps=[step.model_dump(exclude_none=True) for step in steps] if steps is not None else None)
@@ -71,8 +83,11 @@ def create_server(cfg, dispatch=async_request):
     return server
 
 
-def main():
-    create_server(load_config()).run()
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="gnd-mcp")
+    parser.add_argument("--config", type=Path, default=None)
+    args = parser.parse_args(argv)
+    create_server(load_config(args.config)).run()
 
 
 if __name__ == "__main__":

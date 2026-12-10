@@ -22,4 +22,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+testpaths = ["tests/unit", "tests/fake_probe"]
 markers = ["hardware: tests requiring an attached STM32H743"]

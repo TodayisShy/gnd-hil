@@ -1,13 +1,38 @@
+import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARD_ID = r"[a-z0-9][a-z0-9-]*"
-RecipeId = Literal["mcu-cortex-m", "linux-soc-ssh", "jtag-generic"]
+RecipeId = Literal["mcu-cortex-m", "linux-soc-ssh", "linux-soc-uart", "jtag-generic"]
+
+
+EXPECTED_SCHEMA_SNIPPET = """schema_version: 1
+board: linux-board-01
+runtime:
+  python_executable: <PATH_TO_PYTHON>
+  http_port: 18765
+  mirror_port: 7777
+serial:
+  port: COM6
+  baudrate: 115200
+  timeout_s: 0.02
+"""
+
+
+class ConfigError(ValueError):
+    def __init__(self, message: str, *, path: Path | None = None):
+        self.path = path
+        self.expected_schema_snippet = EXPECTED_SCHEMA_SNIPPET
+        detail = {"error": message, "expected_schema_snippet": EXPECTED_SCHEMA_SNIPPET}
+        if path is not None:
+            detail["config_path"] = str(path)
+        super().__init__(json.dumps(detail, ensure_ascii=False))
 
 
 class Model(BaseModel):
@@ -74,6 +99,10 @@ class BoardBinding(Model):
     usb_serial: str | None = Field(default=None, min_length=1)
     usb_location: str | None = Field(default=None, min_length=1)
     usb_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
+    usb_vid: int | None = Field(default=None, ge=0, le=0xFFFF)
+    usb_pid: int | None = Field(default=None, ge=0, le=0xFFFF)
+    serial_number: str | None = Field(default=None, min_length=1)
+    location: str | None = Field(default=None, min_length=1)
 
 
 class DiscoveryToolConfig(Model):
@@ -100,16 +129,26 @@ class BoardConfig(Model):
 
 
 class Config(BoardConfig):
+    schema_version: int = Field(default=1, ge=1, le=1)
     board: str = Field(pattern=rf"^{BOARD_ID}$")
     runtime: RuntimeConfig
     boards: dict[str, BoardConfig] = Field(default_factory=dict)
     tools: DiscoveryToolConfig = Field(default_factory=DiscoveryToolConfig)
     _root: Path = PrivateAttr(default=ROOT)
+    _config_path: Path = PrivateAttr(default=ROOT / "config.yaml")
     _primary: tuple[str, BoardConfig] | None = PrivateAttr(default=None)
 
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def config_path(self) -> Path:
+        return self._config_path
+
+    @property
+    def state_dir(self) -> Path:
+        return self.root / ".gnd"
 
     @property
     def board_ids(self) -> tuple[str, ...]:
@@ -146,8 +185,19 @@ class Config(BoardConfig):
         return view
 
 
-def load_config(path: Path = ROOT / "config.yaml") -> Config:
-    path = path.resolve()
-    config = Config.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+def load_config(path: Path | None = None) -> Config:
+    requested = path or (Path(os.environ["GND_CONFIG"]) if os.environ.get("GND_CONFIG") else None)
+    if requested is None:
+        candidate = Path.cwd() / "config.yaml"
+        requested = candidate if candidate.is_file() else ROOT / "config.yaml"
+    path = requested.expanduser().resolve()
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config = Config.model_validate(raw)
+    except FileNotFoundError as exc:
+        raise ConfigError(f"configuration file does not exist: {path}", path=path) from exc
+    except (OSError, yaml.YAMLError, ValidationError) as exc:
+        raise ConfigError(f"invalid configuration: {exc}", path=path) from exc
     config._root = path.parent
+    config._config_path = path
     return config.for_board()
