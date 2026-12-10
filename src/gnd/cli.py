@@ -101,6 +101,26 @@ def run(cfg, args, journal):
 
         asyncio.run(serve(cfg, ready=emit))
         return {"stopped": True}
+    if command == "watch":
+        from gnd.daemon.events import CHANNELS
+        from gnd.daemon.ipc import token_path
+        from gnd.daemon.watch import format_event, iter_events
+
+        channel = args.channel
+        if channel != "all" and channel not in CHANNELS - {"system"}:
+            raise ValueError("watch channel must be all, ssh, uart or agent")
+        cursor = args.since
+        while True:
+            try:
+                token = token_path(cfg).read_text(encoding="ascii").strip()
+                for event in iter_events("127.0.0.1", cfg.runtime.event_port, token,
+                                         since=cursor, channel=channel, board_id=args.board):
+                    cursor = max(cursor, event["sequence"])
+                    print(format_event(event), flush=True)
+                time.sleep(0.1)
+            except (OSError, TimeoutError):
+                time.sleep(0.1)
+        return {"sequence": cursor}
     if command == "new-task":
         from gnd.harbor.task import new_task
 
@@ -153,6 +173,11 @@ def main(argv=None):
     daemon = subs.add_parser("daemon")
     daemon.add_argument("action", choices=("start", "stop", "restart", "status", "logs"), nargs="?")
     daemon.add_argument("--stop", action="store_true")
+    watch = subs.add_parser("watch")
+    watch.add_argument("--board", required=True)
+    watch.add_argument("--since", type=int, default=0)
+    watch.add_argument("--channel", choices=("all", "ssh", "uart", "agent"), default="all")
+    watch.add_argument("--config", dest="watch_config", type=Path, default=None)
     task = subs.add_parser("new-task")
     task.add_argument("task_id", nargs="?", default=TASK_ID)
     firmware = subs.add_parser("build-and-flash")
@@ -175,13 +200,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     session_id = uuid4().hex
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(getattr(args, "watch_config", None) or args.config)
         journal = Recorder(args.journal or cfg.root / ".gnd" / f"cli-{session_id}.jsonl", session_id)
         phase = {
             "doctor": "env_setup", "daemon": "env_setup", "new-task": "task_authoring",
             "build-and-flash": "build", "send-and-measure": "verify", "read-regs": "verify",
             "run-baseline": "verify", "export-harbor": "export",
-            "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop",
+            "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop", "watch": "agent_loop",
         }[args.command]
         if args.journal and args.command in {"build-and-flash", "send-and-measure", "read-regs"}:
             phase = "agent_loop"
@@ -200,7 +225,12 @@ def main(argv=None):
         payload.update(ok=False, cli_elapsed_sec=time.perf_counter() - start)
         emit(payload)
         return 1
-    except (Exception, KeyboardInterrupt) as exc:
+    except KeyboardInterrupt:
+        if args.command == "watch":
+            return 0
+        emit({"ok": False, "error": "KeyboardInterrupt", "cli_elapsed_sec": time.perf_counter() - start})
+        return 130
+    except Exception as exc:
         emit({"ok": False, "error": f"{type(exc).__name__}: {exc}", "cli_elapsed_sec": time.perf_counter() - start})
         return 1
 

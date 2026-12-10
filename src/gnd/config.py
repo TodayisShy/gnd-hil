@@ -18,6 +18,7 @@ runtime:
   python_executable: <PATH_TO_PYTHON>
   http_port: 18765
   mirror_port: 7777
+  event_port: 18766
 serial:
   port: COM6
   baudrate: 115200
@@ -49,6 +50,7 @@ class RuntimeConfig(Model):
     python_executable: Path
     http_port: int = Field(ge=1, le=65535)
     mirror_port: int = Field(ge=1, le=65535)
+    event_port: int = Field(default=18766, ge=1, le=65535)
 
 
 class Toolchain(Model):
@@ -159,8 +161,8 @@ class Config(BoardConfig):
     def validate_bindings(self):
         if any(not re.fullmatch(BOARD_ID, board) for board in self.boards):
             raise ValueError("invalid board name")
-        if self.runtime.http_port == self.runtime.mirror_port:
-            raise ValueError("IPC and mirror ports must be distinct")
+        if len({self.runtime.http_port, self.runtime.mirror_port, self.runtime.event_port}) != 3:
+            raise ValueError("IPC, mirror and event ports must be distinct")
         return self
 
     def for_board(self, board_id: str | None = None) -> "Config":

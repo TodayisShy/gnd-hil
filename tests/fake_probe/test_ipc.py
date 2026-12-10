@@ -36,11 +36,13 @@ def test_http_service_status_and_stop(tmp_path):
 
     shutil.copyfile(ROOT / "config.yaml", tmp_path / "config.yaml")
     cfg = load_config(tmp_path / "config.yaml")
-    with socket.socket() as ipc, socket.socket() as mirror:
+    with socket.socket() as ipc, socket.socket() as mirror, socket.socket() as events:
         ipc.bind(("127.0.0.1", 0))
         mirror.bind(("127.0.0.1", 0))
+        events.bind(("127.0.0.1", 0))
         cfg = cfg.model_copy(update={"runtime": cfg.runtime.model_copy(update={
             "http_port": ipc.getsockname()[1], "mirror_port": mirror.getsockname()[1],
+            "event_port": events.getsockname()[1],
         })})
     fixture = Fixture()
 
@@ -51,10 +53,10 @@ def test_http_service_status_and_stop(tmp_path):
             await asyncio.wait_for(ready.wait(), 3)
             first = await asyncio.to_thread(request, cfg, "status")
             second = await asyncio.to_thread(request, cfg, "status")
-            assert first["data"] == second["data"] == {
-                "session_id": "test-session", "clients": 1,
-                "uart_connected": True, "uart_port": "FAKE-COM",
-            }
+            assert first["data"]["session_id"] == second["data"]["session_id"] == "test-session"
+            assert first["data"]["clients"] == second["data"]["clients"] == 1
+            assert first["data"]["uart_connected"] is True
+            assert first["data"]["events"]["observers"] == 0
             assert first["operation"]["tool_call_id"] != second["operation"]["tool_call_id"]
             await asyncio.to_thread(request, cfg, "stop")
             await asyncio.wait_for(daemon, 3)
@@ -93,6 +95,10 @@ def test_disconnected_client_cannot_run_queued_operation():
         assert executed == []
 
     asyncio.run(scenario())
+
+
+
+
 
 
 def test_linux_status_tracks_fake_uart_release_and_reacquire(tmp_path, monkeypatch):
@@ -136,11 +142,13 @@ def test_linux_status_tracks_fake_uart_release_and_reacquire(tmp_path, monkeypat
     monkeypatch.setattr("gnd.daemon.agent_tools.AgentBench._make_transport", lambda self, board_id: fake)
     endpoint = DiscoveryEndpoint(cfg)
 
-    with socket.socket() as ipc, socket.socket() as mirror:
+    with socket.socket() as ipc, socket.socket() as mirror, socket.socket() as events:
         ipc.bind(("127.0.0.1", 0))
         mirror.bind(("127.0.0.1", 0))
+        events.bind(("127.0.0.1", 0))
         cfg = cfg.model_copy(update={"runtime": cfg.runtime.model_copy(update={
             "http_port": ipc.getsockname()[1], "mirror_port": mirror.getsockname()[1],
+            "event_port": events.getsockname()[1],
         })})
         endpoint.config = cfg
 

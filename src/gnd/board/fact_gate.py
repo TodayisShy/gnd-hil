@@ -155,10 +155,13 @@ def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: 
                 if not available(tool):
                     missing.append(f"tools.{tool}")
     elif recipe.id == "linux-soc-ssh":
-        if not cfg.ssh or (board.get("ssh") or {}).get("status") in {"unreachable", "timeout"}:
+        ssh_unreachable = ((board.get("ssh") or {}).get("status") in {"unreachable", "timeout"}
+                           or (mode == "runtime" and cfg.serial is not None))
+        if not cfg.ssh and not (mode == "runtime" and cfg.serial):
             missing.append("runtime.ssh")
-        if not available("ssh"):
-            missing.append("tools.ssh")
+        if mode == "build" or not ssh_unreachable:
+            if not available("ssh"):
+                missing.append("tools.ssh")
         if mode == "build" and (not cfg.ssh or not cfg.ssh.cross_compiler or not cfg.ssh.cross_compiler.is_file()):
             missing.append("runtime.ssh.cross_compiler")
     elif recipe.id == "linux-soc-uart":

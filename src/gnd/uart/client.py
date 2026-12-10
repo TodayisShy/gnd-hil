@@ -69,7 +69,8 @@ class Mirror:
 
 
 class UartClient:
-    def __init__(self, config: SerialConfig, factory=serial.Serial, *, port_resolver=None):
+    def __init__(self, config: SerialConfig, factory=serial.Serial, *, port_resolver=None,
+                 event_sink=None, board_id="unknown", session_id="unknown"):
         self.config = config
         self.factory = factory
         self.port_resolver = port_resolver
@@ -87,6 +88,20 @@ class UartClient:
         self.completed_at = 0.0
         self._partial_last_data: float | None = None
         self._worker: ThreadPoolExecutor | None = None
+        self.event_sink = event_sink
+        self.board_id = board_id
+        self.session_id = session_id
+        self.operation_id = None
+
+    def set_operation(self, operation_id: str | None):
+        self.operation_id = operation_id
+
+    def _emit_event(self, event_type, direction, data):
+        if self.event_sink is not None:
+            try:
+                self.event_sink(self.operation_id or "system", event_type, direction, data)
+            except Exception:
+                pass
 
     async def _io(self, function, *args):
         if self._worker is None:
@@ -150,14 +165,18 @@ class UartClient:
                 try:
                     await self._io(self._connect)
                     self.last_error = None
+                    if self.disconnections:
+                        self._emit_event("transport_reconnected", "meta", {"port": self.active_port})
                 except (OSError, serial.SerialException) as exc:
                     self.last_error = str(exc)
+                    self._emit_event("transport_error", "meta", {"error": self.last_error})
                     await asyncio.sleep(0.2)
                     continue
             try:
                 data, stamp = await self._io(self._read)
             except (OSError, serial.SerialException) as exc:
                 self.last_error = str(exc)
+                self._emit_event("transport_error", "meta", {"error": self.last_error})
                 self.disconnections += 1
                 self.generation_cursor = self.ring.cursor
                 self._partial_last_data = None
@@ -169,6 +188,7 @@ class UartClient:
                 self.line_changed.set()
                 continue
             if data:
+                self._emit_event("uart_rx", "rx", {"chunk": data.decode("utf-8", errors="replace"), "bytes": len(data)})
                 self.ring.append(data, stamp)
                 self.mirror.publish(data)
                 self.changed.set()
@@ -185,6 +205,7 @@ class UartClient:
                 self.line_changed.set()
 
     async def write(self, data: bytes):
+        self._emit_event("uart_tx", "tx", {"chunk": data.decode("utf-8", errors="replace"), "bytes": len(data)})
         await self._io(self._write, data)
 
     def _write(self, data: bytes):

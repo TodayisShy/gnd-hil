@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import re
@@ -81,10 +82,15 @@ class ProcessRunner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
-async def _read_bounded(stream: asyncio.StreamReader) -> str:
+async def _read_bounded(stream: asyncio.StreamReader, stream_sink=None, direction: str | None = None) -> str:
     output = bytearray()
     truncated = False
     while chunk := await stream.read(8192):
+        if stream_sink is not None:
+            try:
+                stream_sink(direction, chunk)
+            except Exception:
+                pass
         remaining = _PROCESS_OUTPUT_LIMIT - len(output)
         output.extend(chunk[:remaining])
         truncated |= len(chunk) > remaining
@@ -96,6 +102,38 @@ async def _read_bounded(stream: asyncio.StreamReader) -> str:
 def _validate_timeout(timeout: float) -> None:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("process timeout must be finite and positive")
+
+
+def _run_process_threaded(argv, *, timeout, cwd, stream_sink):
+    process = subprocess.Popen(
+        list(argv), cwd=cwd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert process.stdout is not None and process.stderr is not None
+
+    def read_stream(stream, direction):
+        output = bytearray()
+        truncated = False
+        while chunk := stream.read(8192):
+            stream_sink(direction, chunk)
+            remaining = _PROCESS_OUTPUT_LIMIT - len(output)
+            output.extend(chunk[:remaining])
+            truncated |= len(chunk) > remaining
+        if truncated:
+            output.extend(b"\n[output truncated]\n")
+        return output.decode("utf-8", errors="replace")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stdout_future = pool.submit(read_stream, process.stdout, "stdout")
+        stderr_future = pool.submit(read_stream, process.stderr, "stderr")
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise TimeoutError("SSH process timed out") from None
+        return subprocess.CompletedProcess(argv, returncode,
+                                           stdout_future.result(), stderr_future.result())
 
 
 async def _run_detaching_process(
@@ -126,11 +164,14 @@ async def _run_detaching_process(
 
 async def run_process(
     argv: Sequence[str], *, timeout: float, cwd: Path | None = None,
-    detach: bool = False,
+    detach: bool = False, stream_sink=None,
 ) -> subprocess.CompletedProcess[str]:
     _validate_timeout(timeout)
     if detach:
         return await _run_detaching_process(argv, timeout=timeout, cwd=cwd)
+    if stream_sink is not None:
+        return await asyncio.to_thread(_run_process_threaded, argv, timeout=timeout,
+                                       cwd=cwd, stream_sink=stream_sink)
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=cwd, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -139,7 +180,9 @@ async def run_process(
     try:
         async with asyncio.timeout(timeout):
             stdout, stderr, returncode = await asyncio.gather(
-                _read_bounded(process.stdout), _read_bounded(process.stderr), process.wait(),
+                _read_bounded(process.stdout, stream_sink, "stdout"),
+                _read_bounded(process.stderr, stream_sink, "stderr"),
+                process.wait(),
             )
     except (TimeoutError, asyncio.CancelledError):
         with suppress(ProcessLookupError):
@@ -205,6 +248,7 @@ class SshAdapter:
         known_hosts: Path | None = None, remote_root: str = "/tmp/gnd-hil",
         artifact_root: Path | None = None, multiplex: bool | None = None,
         connect_timeout_s: float = 3, runner: ProcessRunner = run_process,
+        event_sink=None,
     ):
         if not _ALIAS.fullmatch(alias) or alias.isdecimal():
             raise ValueError("SSH target must be a configured alias")
@@ -217,6 +261,7 @@ class SshAdapter:
         self.artifact_root = artifact_root.resolve() if artifact_root is not None else None
         self.multiplex = os.name != "nt" if multiplex is None else multiplex
         self.runner = runner
+        self.event_sink = event_sink
         self._options = [
             "BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
             "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "ProxyCommand=none",
@@ -315,13 +360,19 @@ class SshAdapter:
         )
         return result if result.returncode else None
 
-    async def _execute(self, command: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    async def _execute(self, command: Sequence[str], timeout: float, stream_sink=None) -> subprocess.CompletedProcess[str]:
         failure = await self._start_master(timeout)
         if failure is not None:
             return failure
-        return await self.runner(
-            [*self._argv("ssh"), "-T", self.alias, shlex.join(command)], timeout=timeout,
-        )
+        argv = [*self._argv("ssh"), "-T", self.alias, shlex.join(command)]
+        if stream_sink is None:
+            return await self.runner(argv, timeout=timeout)
+        try:
+            return await self.runner(argv, timeout=timeout, stream_sink=stream_sink)
+        except TypeError as exc:
+            if "stream_sink" not in str(exc):
+                raise
+            return await self.runner(argv, timeout=timeout)
 
     def _window(self, start: int, generation: int) -> tuple[bytes, bool]:
         if self.uart.disconnections != generation:
@@ -378,23 +429,43 @@ class SshAdapter:
         self._sync_generation()
         return self.uart.ring.cursor, self.uart.disconnections, self.uart.connection is not None
 
-    async def run(self, operation: str, *, timeout: float = 10) -> dict:
+    def _emit_event(self, operation_id, event_type, direction, data):
+        if self.event_sink is not None:
+            try:
+                self.event_sink(operation_id, event_type, direction, data)
+            except Exception:
+                pass
+
+    async def run(self, operation: str, *, timeout: float = 10, operation_id: str | None = None) -> dict:
         if operation not in _OPERATIONS:
             raise ValueError(f"unsupported Linux operation: {operation!r}")
         _validate_timeout(timeout)
         async with self._io_lock:
             mark = self._uart_mark()
+            operation_id = operation_id or uuid4().hex
+            self._emit_event(operation_id, "ssh_operation", "meta", {"operation": operation})
+
+            def stream_sink(direction, chunk):
+                event_type = "ssh_stdout" if direction == "stdout" else "ssh_stderr"
+                self._emit_event(operation_id, event_type, direction, {
+                    "chunk": chunk.decode("utf-8", errors="replace"), "bytes": len(chunk),
+                })
+
             try:
                 async with asyncio.timeout(timeout):
-                    result = await self._execute(_OPERATIONS[operation], timeout)
+                    result = await self._execute(_OPERATIONS[operation], timeout, stream_sink=stream_sink)
             except (OSError, TimeoutError) as exc:
                 self._ssh_ok = False
+                self._emit_event(operation_id, "transport_error", "meta", {"error": str(exc)})
                 result = subprocess.CompletedProcess(
                     (), 124 if isinstance(exc, TimeoutError) else 127,
                     "", str(exc) or "SSH command timed out",
                 )
             else:
                 self._ssh_ok = result.returncode == 0
+            self._emit_event(operation_id, "command_completed", "meta", {
+                "returncode": result.returncode, "elapsed_s": None,
+            })
             return {
                 **self.status(), "operation": operation, "returncode": result.returncode,
                 "stdout": result.stdout, "stderr": result.stderr,

@@ -13,6 +13,7 @@ from gnd.daemon.locks import finish_in_thread
 from gnd.daemon.session import BoardSession
 from gnd.daemon.locks import HardwareLease
 from gnd.daemon.interaction import parse_steps
+from gnd.daemon.events import EventBus
 from gnd.diagnostics import (
     addr2line_for_gcc,
     analyze_map,
@@ -40,11 +41,12 @@ TOOLS = {"inspect_bench", "build_and_deploy", "interact_and_watch", "diagnose_ta
 
 
 class UartOnlySession:
-    def __init__(self, config):
+    def __init__(self, config, event_sink=None):
         self.config = config
         self.id = uuid4().hex
         self.recorder = Recorder(config.root / ".gnd" / f"uart-{self.id}.jsonl", self.id)
-        self.uart = UartClient(config.serial, port_resolver=lambda: resolve_serial_port(config))
+        self.uart = UartClient(config.serial, port_resolver=lambda: resolve_serial_port(config),
+                                event_sink=event_sink, board_id=config.board, session_id=self.id)
         self.lease = HardwareLease()
         self.bus = asyncio.Lock()
         self._ssh_ok = False
@@ -83,6 +85,12 @@ class AgentBench:
     def __init__(self, board):
         self.primary = board
         self.cfg = board.config
+        self.events = EventBus(self.cfg.root, self.cfg.board, getattr(board, "id", uuid4().hex))
+        if hasattr(board, "uart"):
+            board.uart.event_sink = lambda operation_id, event_type, direction, data: self.events.emit(
+                operation_id=operation_id, channel="uart", direction=direction,
+                event_type=event_type, data=data, board_id=self.cfg.board,
+                session_id=getattr(board, "id", self.events.session_id))
         self.artifacts = self.cfg.root / ".gnd" / "linux-build"
         self.claimed_ports = {}
         self.claimed_probes = {}
@@ -113,10 +121,13 @@ class AgentBench:
 
     def status_summary(self, board_id=None):
         if self.primary_mcu and (board_id is None or board_id == self.cfg.board):
-            return self.primary.status()
+            result = self.primary.status()
+            result["events"] = self.events.metrics()
+            return result
         boards = self.pool.snapshot()
         for name, details in boards.items():
             details["lease_holder"] = self.lease_holders.get(name)
+            details["events"] = self.events.metrics()
         if board_id is not None:
             try:
                 return boards[board_id]
@@ -132,13 +143,21 @@ class AgentBench:
             raise ValueError("configured UART is already bound to another board")
         if cfg.probe and self.claimed_probes.get(cfg.probe.uid.casefold(), board_id) != board_id:
             raise ValueError("configured probe is already bound to another board")
+        event_sink = lambda operation_id, event_type, direction, data: self.events.emit(
+            operation_id=operation_id, channel="uart", direction=direction,
+                event_type=event_type, data=data, board_id=cfg.board)
         if cfg.recipe == "linux-soc-ssh" and cfg.ssh:
-            uart = UartClient(cfg.serial, port_resolver=lambda: resolve_serial_port(cfg))
+            uart = UartClient(cfg.serial, port_resolver=lambda: resolve_serial_port(cfg),
+                              event_sink=event_sink, board_id=cfg.board, session_id=self.events.session_id)
             known_hosts = cfg.ssh.known_hosts or cfg.root / ".gnd" / f"known_hosts_{board_id}"
             device = SshAdapter.from_config(cfg.ssh.model_copy(update={"known_hosts": known_hosts}), uart,
-                                             artifact_root=self.artifacts)
+                                             artifact_root=self.artifacts,
+                                             event_sink=lambda operation_id, event_type, direction, data:
+                                             self.events.emit(operation_id=operation_id, channel="ssh",
+                                                              direction=direction, event_type=event_type, data=data,
+                                                              board_id=cfg.board))
         elif cfg.recipe == "linux-soc-uart":
-            device = UartOnlySession(cfg)
+            device = UartOnlySession(cfg, event_sink=event_sink)
         elif cfg.recipe == "mcu-cortex-m" and cfg.probe:
             device = BoardSession(cfg)
         else:
@@ -223,15 +242,15 @@ class AgentBench:
             if any(step.channel == "uart" and not SshAdapter.allowed_uart_command(
                     step.command, ssh_reachable=device._ssh_ok is True) for step in steps):
                 raise ValueError("use an approved Linux console diagnostic command")
-            return await self._interact_steps(device, steps, batch)
+            return await self._interact_steps(device, steps, batch, data.get("operation_id"))
         if any(step.channel == "ssh" for step in steps):
             raise ValueError("this adapter does not support SSH")
         async with device.lease.write(), device.bus:
             if any(step.channel == "swd_mailbox" for step in steps):
                 await asyncio.to_thread(prove_mailbox_symbol, device.current_elf)
-            return await self._interact_steps(device, steps, batch)
+            return await self._interact_steps(device, steps, batch, data.get("operation_id"))
 
-    async def _interact_steps(self, device, steps, batch):
+    async def _interact_steps(self, device, steps, batch, operation_id=None):
         start = time.perf_counter()
         observations = []
         for step in steps:
@@ -241,7 +260,7 @@ class AgentBench:
                     disconnect_on_error=False,
                 )
             elif step.channel == "ssh":
-                result = await device.run(step.command, timeout=step.timeout)
+                result = await device.run(step.command, timeout=step.timeout, operation_id=operation_id)
             else:
                 result = await self._uart_window(device.uart, step.command, step.wait_pattern,
                                                  step.timeout, getattr(device, "protocol", None))
@@ -425,38 +444,50 @@ class AgentBench:
 
     async def dispatch(self, route, data):
         cfg = self.cfg.for_board(data.get("board_id"))
+        operation_id = data.get("operation_id") or uuid4().hex
+        self.events.emit(operation_id=operation_id, channel="agent", direction="in",
+                         event_type="agent_request", data={"route": route, "board_id": cfg.board})
         if route == "inspect_bench":
-            return await self.inspect(cfg.board, data.get("recipe"))
+            result = await self.inspect(cfg.board, data.get("recipe"))
+            self.events.emit(operation_id=operation_id, channel="system", direction="meta",
+                             event_type="command_completed", data={"route": route, "ok": True})
+            return result
         gate = fact_gate(cfg)
         if not gate["ok"]:
             return gate
         async with self.device(cfg.board) as device:
-            if route in {"build_and_deploy", "verify_gate"} and not isinstance(device, (BoardSession, SshAdapter)):
-                raise ValueError(f"{route} is unavailable for the {cfg.recipe} recipe")
-            if route == "build_and_deploy":
-                return await self._deploy(cfg, device, data)
-            if route == "interact_and_watch":
-                return await self._interact(device, data)
-            if route == "api/v1/uart/script":
-                return await self._script(device, data["script"])
-            if route == "swd_mailbox_write":
-                return await self._interact(device, {"channel": "swd_mailbox", "hz": data["hz"],
-                                                     "timeout_s": data.get("timeout_s")})
-            if route == "diagnose_target":
-                return await self._diagnose(device, data)
-            if route == "verify_gate":
-                return await self._verify(cfg, device, data["spec"], compact=data.get("compact") is True)
-            if route == "recover" and isinstance(device, BoardSession):
-                class RecoveryAdapter:
-                    async def sysresetreq(self):
-                        await device._probe_call(device.probe.sysresetreq)
+            if hasattr(device.uart, "set_operation"):
+                device.uart.set_operation(operation_id)
+            try:
+                if route in {"build_and_deploy", "verify_gate"} and not isinstance(device, (BoardSession, SshAdapter)):
+                    raise ValueError(f"{route} is unavailable for the {cfg.recipe} recipe")
+                if route == "build_and_deploy":
+                    return await self._deploy(cfg, device, data)
+                if route == "interact_and_watch":
+                    return await self._interact(device, data)
+                if route == "api/v1/uart/script":
+                    return await self._script(device, data["script"])
+                if route == "swd_mailbox_write":
+                    return await self._interact(device, {"channel": "swd_mailbox", "hz": data["hz"],
+                                                         "timeout_s": data.get("timeout_s")})
+                if route == "diagnose_target":
+                    return await self._diagnose(device, data)
+                if route == "verify_gate":
+                    return await self._verify(cfg, device, data["spec"], compact=data.get("compact") is True)
+                if route == "recover" and isinstance(device, BoardSession):
+                    class RecoveryAdapter:
+                        async def sysresetreq(self):
+                            await device._probe_call(device.probe.sysresetreq)
 
-                    async def connect_under_reset(self):
-                        await device._probe_call(device.probe.connect_under_reset)
-                        device.probe_generation += 1
+                        async def connect_under_reset(self):
+                            await device._probe_call(device.probe.connect_under_reset)
+                            device.probe_generation += 1
 
-                async with device.lease.write(), device.bus:
-                    return await RecoveryController(RecoveryAdapter(), device.uart).recover(
-                        data["level"], confirm=data.get("confirm_power_cycle") is True
-                    )
+                    async with device.lease.write(), device.bus:
+                        return await RecoveryController(RecoveryAdapter(), device.uart).recover(
+                            data["level"], confirm=data.get("confirm_power_cycle") is True
+                        )
+            finally:
+                if hasattr(device.uart, "set_operation"):
+                    device.uart.set_operation(None)
         raise ValueError("operation unavailable for board")

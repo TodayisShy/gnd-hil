@@ -63,6 +63,68 @@ def test_readonly_gate_allows_linux_runtime_without_build_facts(tmp_path):
     assert report["ok"]
 
 
+def test_linux_ssh_gate_allows_uart_bootstrap_when_network_is_unreachable(tmp_path):
+    from gnd.board.fact_gate import fact_gate
+    from gnd.config import load_config
+
+    source = Path(__file__).resolve().parents[2] / "config.example.yaml"
+    config = load_config(source)
+    values = config.model_dump()
+    values["board"] = "linux-board-01"
+    values["recipe"] = "linux-soc-ssh"
+    values["probe"] = None
+    values["toolchain"] = None
+    values["ssh"] = {"alias": "linux-lab", "host": "192.0.2.10"}
+    values["serial"] = {"port": "COM6", "baudrate": 115200, "timeout_s": 0.02}
+    values["boards"] = {}
+    config = type(config).model_validate(values)
+    config._root = tmp_path
+    facts_dir = tmp_path / "boards/linux-board-01"
+    facts_dir.mkdir(parents=True)
+    (facts_dir / "board_facts.yaml").write_text(
+        "schema_version: 2\ntarget: linux-board-01\narchitecture: arm64\n"
+        "serial_console: COM6\ntiming: {boot_timeout_s: 5}\n"
+        "deploy: ssh\ntools: {ssh: openssh}\nsafety: {mass_erase_allowed: false}\n",
+        encoding="utf-8",
+    )
+    discovery = {"boards": {config.board: {
+        "serial_status": "matched", "ssh": {"status": "unreachable"},
+        "tools": {"ssh": {"available": False}},
+    }}}
+
+    report = fact_gate(config, discovery=discovery)
+
+    assert report["ok"]
+    assert report["missing_facts"] == []
+
+
+def test_linux_ssh_runtime_gate_without_discovery_keeps_uart_escape_hatch(tmp_path):
+    from gnd.board.fact_gate import fact_gate
+    from gnd.config import load_config
+
+    config = load_config(Path(__file__).resolve().parents[2] / "config.example.yaml")
+    values = config.model_dump()
+    values.update({"board": "linux-board-01", "recipe": "linux-soc-ssh",
+                   "probe": None, "toolchain": None,
+                   "ssh": {"alias": "linux-lab", "host": "192.0.2.10"},
+                   "serial": {"port": "COM6", "baudrate": 115200, "timeout_s": 0.02},
+                   "boards": {}})
+    config = type(config).model_validate(values)
+    config._root = tmp_path
+    board_dir = tmp_path / "boards/linux-board-01"
+    board_dir.mkdir(parents=True)
+    (board_dir / "board_facts.yaml").write_text(
+        "schema_version: 2\ntarget: linux-board-01\narchitecture: arm64\n"
+        "serial_console: COM6\ntiming: {boot_timeout_s: 5}\ndeploy: ssh\n"
+        "tools: {ssh: openssh}\nsafety: {mass_erase_allowed: false}\n",
+        encoding="utf-8",
+    )
+
+    report = fact_gate(config)
+
+    assert report["ok"]
+
+
 def test_readonly_gate_does_not_require_cross_compiler(tmp_path):
     from gnd.board.fact_gate import fact_gate
     from gnd.config import load_config

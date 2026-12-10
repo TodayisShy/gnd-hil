@@ -335,6 +335,54 @@ def test_process_runner_preserves_argument_boundaries_and_times_out(tmp_path):
     asyncio.run(scenario())
 
 
+def test_process_runner_streams_windows_safe_pipe_chunks(tmp_path):
+    async def scenario():
+        chunks = []
+        result = await run_process(
+            [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"],
+            timeout=5, cwd=tmp_path, stream_sink=lambda direction, chunk: chunks.append((direction, chunk)),
+        )
+        assert result.stdout.strip() == "out"
+        assert result.stderr.strip() == "err"
+        assert {direction for direction, _ in chunks} == {"stdout", "stderr"}
+
+    asyncio.run(scenario())
+
+
+def test_ssh_streams_stdout_and_stderr_chunks_before_completion():
+    async def scenario():
+        uart = FakeUart()
+        events = []
+
+        async def runner(argv, *, timeout, cwd=None, detach=False, stream_sink=None):
+            assert stream_sink is not None
+            stream_sink("stdout", b"part-1")
+            await asyncio.sleep(0)
+            stream_sink("stderr", b"warning")
+            stream_sink("stdout", b"part-2")
+            return subprocess.CompletedProcess(argv, 0, "part-1part-2", "warning")
+
+        def event_sink(operation_id, event_type, direction, data):
+            events.append((operation_id, event_type, direction, data))
+
+        adapter = SshAdapter("lab-board", uart, runner=runner, multiplex=False,
+                             event_sink=event_sink)
+        await adapter.start()
+        try:
+            result = await adapter.run("uname", operation_id="op-01")
+        finally:
+            await adapter.close()
+
+        assert result["stdout"] == "part-1part-2"
+        assert result["stderr"] == "warning"
+        assert [event[1] for event in events] == [
+            "ssh_operation", "ssh_stdout", "ssh_stderr", "ssh_stdout", "command_completed",
+        ]
+        assert all(event[0] == "op-01" for event in events)
+
+    asyncio.run(scenario())
+
+
 def test_pool_keeps_same_board_exclusive_without_blocking_other_boards():
     async def scenario():
         left, right = FakeUart(), FakeUart()

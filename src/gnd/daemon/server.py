@@ -3,6 +3,7 @@ import hmac
 import json
 import secrets
 import os
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -17,6 +18,7 @@ from gnd.harbor.timing import Recorder
 from gnd.hygiene import clean_payload, redact
 from gnd.uart.client import Mirror
 from gnd.uart.script import load_script
+from gnd.daemon.events import Event
 
 MAX_BODY = 65536
 
@@ -97,6 +99,7 @@ async def serve(cfg, *, board=None, ready=None):
         board = (BoardSession(selected) if selected.recipe == "mcu-cortex-m"
                  else DiscoveryEndpoint(selected))
     bench = AgentBench(board)
+    await bench.events.start()
     stopped = asyncio.Event()
     token = secrets.token_hex(32)
     clients = set()
@@ -127,6 +130,7 @@ async def serve(cfg, *, board=None, ready=None):
             "status": status, "pid": os.getpid(), "config_path": str(cfg.config_path),
             "board_id": cfg.board, "recipe": cfg.recipe,
             "http_port": cfg.runtime.http_port, "mirror_port": cfg.runtime.mirror_port,
+            "event_port": cfg.runtime.event_port,
             "uart_connected": uart_connected, "uart_status": uart_status,
             "uart_port": uart_port, "lease_holder": lease_holder,
             "ssh_status": ssh_status, "last_error": last_error,
@@ -166,6 +170,9 @@ async def serve(cfg, *, board=None, ready=None):
                 if route == "stop":
                     value = await dispatch(board, route, data)
                 elif route == "status":
+                    operation_id = uuid4().hex
+                    bench.events.emit(operation_id=operation_id, channel="agent", direction="in",
+                                      event_type="agent_request", data={"route": route})
                     value = bench.status_summary(data.get("board_id"))
                 elif route == "scan":
                     value = await bench.discover(probe=data.get("probe", False), check_ssh=data.get("check_ssh", False))
@@ -193,8 +200,12 @@ async def serve(cfg, *, board=None, ready=None):
                     holder = f"{route}:{uuid4().hex}"
                     async def execute():
                         async with bench.request_lease(board_id, deadline, holder=holder):
+                            data["operation_id"] = holder
                             if route in TOOLS:
-                                return await bench.dispatch(route, data)
+                                value = await bench.dispatch(route, data)
+                                bench.events.emit(operation_id=holder, channel="system", direction="meta",
+                                                  event_type="command_completed", data={"route": route, "ok": True})
+                                return value
                             if startup_error and route in {"flash", "verify", "reset", "measure", "registers"}:
                                 await board.start()
                             return await dispatch(board, route, data)
@@ -224,29 +235,76 @@ async def serve(cfg, *, board=None, ready=None):
             if route == "stop" and status == "200 OK":
                 stopped.set()
 
+    async def event_reply(reader, writer):
+        subscription = None
+        try:
+            raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+            headers = {
+                name.strip().lower(): value.strip()
+                for name, value in (line.split(":", 1) for line in raw.decode("ascii").split("\r\n")[1:] if line)
+            }
+            if headers.get("authorization", "").strip() != "bearer " + token:
+                raise ValueError("invalid event stream authorization")
+            query = headers.get("x-gnd-since", "0")
+            channels = headers.get("x-gnd-channel")
+            board_filter = headers.get("x-gnd-board")
+            query = query.strip()
+            channels = channels.strip() if channels else channels
+            selected = None if not channels or channels == "all" else set(channels.split(","))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            subscription = bench.events.subscribe(since=int(query), channels=selected, board_id=board_filter)
+            for event in subscription.replay:
+                writer.write(event.model_dump_json().encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), 1)
+            while True:
+                event = await subscription.get()
+                if event is None:
+                    break
+                writer.write(event.model_dump_json().encode() + b"\n")
+                await asyncio.wait_for(writer.drain(), 1)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            pass
+        except Exception:
+            pass
+        finally:
+            if subscription is not None:
+                subscription.close()
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
     path = token_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
-    http = await asyncio.start_server(reply, HOST, cfg.runtime.http_port, start_serving=False)
+    http = None
+    events_http = None
     try:
+        http = await asyncio.start_server(reply, HOST, cfg.runtime.http_port, start_serving=False)
+        events_http = await asyncio.start_server(event_reply, HOST, cfg.runtime.event_port, start_serving=False)
         async with http:
-            with board.recorder.span("daemon.start", "env_setup"):
-                try:
-                    await board.start()
-                except (OSError, RuntimeError) as exc:
-                    startup_error = str(exc)
-                uart_mirror = getattr(board.uart, "mirror", Mirror())
-                mirror = await asyncio.start_server(uart_mirror.handle, HOST, cfg.runtime.mirror_port)
-                path.write_text(token, encoding="ascii")
-                await http.start_serving()
-            async with mirror:
-                if ready is not None:
-                    details = board.status()
-                    if startup_error:
-                        details["startup_error"] = redact(startup_error, bench.claimed_probes)
-                    ready(details)
-                write_state("running", startup_error)
-                await stopped.wait()
+            async with events_http:
+                with board.recorder.span("daemon.start", "env_setup"):
+                    try:
+                        await board.start()
+                    except (OSError, RuntimeError) as exc:
+                        startup_error = str(exc)
+                    uart_mirror = getattr(board.uart, "mirror", Mirror())
+                    mirror = await asyncio.start_server(uart_mirror.handle, HOST, cfg.runtime.mirror_port)
+                    path.write_text(token, encoding="ascii")
+                    await http.start_serving()
+                    await events_http.start_serving()
+                async with mirror:
+                    if ready is not None:
+                        details = board.status()
+                        if startup_error:
+                            details["startup_error"] = redact(startup_error, bench.claimed_probes)
+                        ready(details)
+                    write_state("running", startup_error)
+                    await stopped.wait()
     finally:
+        if http is not None and events_http is None:
+            http.close()
+            await http.wait_closed()
         try:
             if path.read_text(encoding="ascii").strip() == token:
                 path.unlink(missing_ok=True)
@@ -260,4 +318,5 @@ async def serve(cfg, *, board=None, ready=None):
             try:
                 await board.close()
             finally:
+                await bench.events.close()
                 write_state("stopped", startup_error)
