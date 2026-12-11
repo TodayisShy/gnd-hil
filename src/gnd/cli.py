@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 from urllib.error import URLError
@@ -110,6 +111,7 @@ def run(cfg, args, journal):
         if channel != "all" and channel not in CHANNELS - {"system"}:
             raise ValueError("watch channel must be all, ssh, uart or agent")
         cursor = args.since
+        auth_retries = 0
         while True:
             try:
                 token = token_path(cfg).read_text(encoding="ascii").strip()
@@ -118,6 +120,14 @@ def run(cfg, args, journal):
                     cursor = max(cursor, event["sequence"])
                     print(format_event(event), flush=True)
                 time.sleep(0.1)
+                auth_retries = 0
+            except PermissionError as exc:
+                if auth_retries == 0:
+                    auth_retries += 1
+                    time.sleep(0.1)
+                    continue
+                print(f"gnd watch authentication failed: {exc}", file=sys.stderr)
+                return 1
             except (OSError, TimeoutError):
                 time.sleep(0.1)
         return {"sequence": cursor}

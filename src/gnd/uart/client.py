@@ -92,6 +92,8 @@ class UartClient:
         self.board_id = board_id
         self.session_id = session_id
         self.operation_id = None
+        self._event_rx_buffer = bytearray()
+        self._event_flush_task: asyncio.Task | None = None
 
     def set_operation(self, operation_id: str | None):
         self.operation_id = operation_id
@@ -102,6 +104,27 @@ class UartClient:
                 self.event_sink(self.operation_id or "system", event_type, direction, data)
             except Exception:
                 pass
+
+    def _publish_rx_events(self, data: bytes):
+        self._event_rx_buffer.extend(data)
+        while b"\n" in self._event_rx_buffer:
+            line, _, remainder = self._event_rx_buffer.partition(b"\n")
+            self._event_rx_buffer = bytearray(remainder)
+            self._emit_event("uart_rx", "rx", {"chunk": (line + b"\n").decode("utf-8", errors="replace"),
+                                                 "bytes": len(line) + 1})
+        if self._event_rx_buffer and self._event_flush_task is None:
+            self._event_flush_task = asyncio.create_task(self._flush_event_rx())
+
+    async def _flush_event_rx(self):
+        try:
+            await asyncio.sleep(0.12)
+            if self._event_rx_buffer:
+                data = bytes(self._event_rx_buffer)
+                self._event_rx_buffer.clear()
+                self._emit_event("uart_rx", "rx", {"chunk": data.decode("utf-8", errors="replace"),
+                                                     "bytes": len(data)})
+        finally:
+            self._event_flush_task = None
 
     async def _io(self, function, *args):
         if self._worker is None:
@@ -140,6 +163,15 @@ class UartClient:
         self.connection = self._open()
 
     async def close(self):
+        if self._event_flush_task is not None:
+            self._event_flush_task.cancel()
+            await asyncio.gather(self._event_flush_task, return_exceptions=True)
+            self._event_flush_task = None
+        if self._event_rx_buffer:
+            data = bytes(self._event_rx_buffer)
+            self._event_rx_buffer.clear()
+            self._emit_event("uart_rx", "rx", {"chunk": data.decode("utf-8", errors="replace"),
+                                                 "bytes": len(data)})
         if self.reader:
             self.reader.cancel()
             with suppress(asyncio.CancelledError):
@@ -188,7 +220,7 @@ class UartClient:
                 self.line_changed.set()
                 continue
             if data:
-                self._emit_event("uart_rx", "rx", {"chunk": data.decode("utf-8", errors="replace"), "bytes": len(data)})
+                self._publish_rx_events(data)
                 self.ring.append(data, stamp)
                 self.mirror.publish(data)
                 self.changed.set()
@@ -205,6 +237,15 @@ class UartClient:
                 self.line_changed.set()
 
     async def write(self, data: bytes):
+        if self._event_flush_task is not None:
+            self._event_flush_task.cancel()
+            await asyncio.gather(self._event_flush_task, return_exceptions=True)
+            self._event_flush_task = None
+        if self._event_rx_buffer:
+            pending = bytes(self._event_rx_buffer)
+            self._event_rx_buffer.clear()
+            self._emit_event("uart_rx", "rx", {"chunk": pending.decode("utf-8", errors="replace"),
+                                                 "bytes": len(pending)})
         self._emit_event("uart_tx", "tx", {"chunk": data.decode("utf-8", errors="replace"), "bytes": len(data)})
         await self._io(self._write, data)
 

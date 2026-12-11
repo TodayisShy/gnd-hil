@@ -51,6 +51,7 @@ class RuntimeConfig(Model):
     http_port: int = Field(ge=1, le=65535)
     mirror_port: int = Field(ge=1, le=65535)
     event_port: int = Field(default=18766, ge=1, le=65535)
+    max_operation_timeout_s: float = Field(default=600, gt=0, le=3600)
 
 
 class Toolchain(Model):
@@ -122,6 +123,8 @@ class BoardConfig(Model):
     probe: ProbeConfig | None = None
     ssh: SSHConfig | None = None
     binding: BoardBinding = Field(default_factory=BoardBinding)
+    shell_prompt: str | None = None
+    uart_echo: bool | None = None
 
     @model_validator(mode="after")
     def validate_probe_binding(self):

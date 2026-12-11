@@ -15,6 +15,7 @@ runtime:
   http_port: 18765
   mirror_port: 7777
   event_port: 18766
+  max_operation_timeout_s: 600
 toolchain:
   arm_none_eabi_gcc: "<PATH_TO_ARM_GCC>"
   cmake: "<PATH_TO_CMAKE>"

@@ -236,6 +236,13 @@ class AgentBench:
 
     async def _interact(self, device, data):
         steps, batch = parse_steps(data)
+        prompt = getattr(device.config, "shell_prompt", None)
+        if prompt is None and getattr(device.config, "recipe", "").startswith("linux-soc"):
+            prompt = "__gnd_default_shell_prompt__"
+        if prompt is not None:
+            steps = [step.model_copy(update={"wait_pattern": prompt})
+                     if step.channel == "uart" and step.wait_pattern is None else step
+                     for step in steps]
         if isinstance(device, SshAdapter):
             if any(step.channel == "swd_mailbox" for step in steps):
                 raise ValueError("this adapter does not support the SWD mailbox")
@@ -263,14 +270,17 @@ class AgentBench:
                 result = await device.run(step.command, timeout=step.timeout, operation_id=operation_id)
             else:
                 result = await self._uart_window(device.uart, step.command, step.wait_pattern,
-                                                 step.timeout, getattr(device, "protocol", None))
+                                                 step.timeout, getattr(device, "protocol", None),
+                                                 echo=getattr(device.config, "uart_echo", None))
             observations.append(result)
             if result.get("ok") is False or result.get("returncode", 0) != 0:
                 break
             if step.wait_pattern is not None and not result["matched"]:
                 break
         if not batch:
-            return observations[0]
+            result = observations[0]
+            result.setdefault("timing_ms", {})["interaction"] = round((time.perf_counter() - start) * 1000, 3)
+            return result
         elapsed = round((time.perf_counter() - start) * 1000, 3)
         last = observations[-1]
         passed = (len(observations) == len(steps) and last.get("ok") is not False
@@ -279,7 +289,7 @@ class AgentBench:
         return {"ok": passed, "steps": observations, "elapsed_ms": elapsed}
 
     @staticmethod
-    async def _uart_window(uart, command, pattern, timeout, protocol=None, *, collect=True):
+    async def _uart_window(uart, command, pattern, timeout, protocol=None, *, collect=True, echo=None):
         cursor = uart.ring.cursor
         generation = uart.disconnections
         # Match simple ASCII lines using a compiled regular expression and bounded input.
@@ -290,6 +300,7 @@ class AgentBench:
         matched = False
         match_latency_ms = None
         wrote = False
+        echo_end = 0 if echo is False else None
         try:
             async with asyncio.timeout(timeout):
                 await uart.write((command + "\n").encode("ascii"))
@@ -304,7 +315,14 @@ class AgentBench:
                         lines = [item for item in events if not protocol or item[2] != protocol.pulse][-8192:]
                         content = bytes(item[2] for item in lines)
                         limit = sum(item[0] < uart.completed_cursor for item in lines)
-                        if limit and expression.search(content[:limit]):
+                        match_content = content[:limit]
+                        if echo_end is None:
+                            state, candidate = AgentBench._echo_boundary(match_content, command)
+                            if state == "incomplete":
+                                await event.wait()
+                                continue
+                            echo_end = candidate
+                        if limit > echo_end and expression.search(match_content[echo_end:].replace(b"\r", b"")):
                             match_latency_ms = round((time.perf_counter() - uart.completed_at) * 1000, 3)
                             matched = True
                             break
@@ -319,6 +337,22 @@ class AgentBench:
         return {"cursor": uart.ring.cursor, "start_cursor": cursor,
                 "text": content.decode("utf-8", "replace"), "matched": matched,
                 "wake_ms": match_latency_ms, "elapsed_ms": round((time.perf_counter() - start) * 1000, 3)}
+
+    @staticmethod
+    def _echo_boundary(content: bytes, command: str):
+        expected = command.encode("ascii")
+        index = 0
+        for character in expected:
+            while index < len(content) and content[index] in b"\r\n":
+                index += 1
+            if index >= len(content):
+                return "incomplete", None
+            if content[index] != character:
+                return "none", 0
+            index += 1
+        while index < len(content) and content[index] in b"\r\n":
+            index += 1
+        return "matched", index
 
     async def _script(self, device, script):
         if isinstance(device, SshAdapter) and any(

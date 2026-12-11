@@ -4,6 +4,7 @@ import shutil
 import socket
 import threading
 from pathlib import Path
+import pytest
 
 from gnd.config import load_config
 from gnd.daemon.server import DiscoveryEndpoint, connected_request, request, serve
@@ -11,6 +12,60 @@ from gnd.harbor.timing import Recorder
 from gnd.uart.client import Mirror
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_event_watch_iter_events_uses_bearer_and_surfaces_401(tmp_path):
+    from gnd.daemon.watch import iter_events
+
+    cfg = load_config(ROOT / "config.yaml")
+    with socket.socket() as ipc, socket.socket() as mirror, socket.socket() as events:
+        ipc.bind(("127.0.0.1", 0))
+        mirror.bind(("127.0.0.1", 0))
+        events.bind(("127.0.0.1", 0))
+        cfg = cfg.model_copy(update={"runtime": cfg.runtime.model_copy(update={
+            "http_port": ipc.getsockname()[1], "mirror_port": mirror.getsockname()[1],
+            "event_port": events.getsockname()[1],
+        })})
+
+    class Fixture:
+        def __init__(self):
+            self.config = cfg
+            self.id = "watch-session"
+            self.uart = type("Uart", (), {"mirror": Mirror(), "connection": None})()
+            self.recorder = Recorder(tmp_path / "events.jsonl", self.id)
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        def status(self):
+            return {"session_id": self.id, "uart_connected": False}
+
+    async def scenario():
+        fixture = Fixture()
+        ready = asyncio.Event()
+        daemon = asyncio.create_task(serve(cfg, board=fixture, ready=lambda _: ready.set()))
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            token = (cfg.state_dir / f"ipc-{cfg.runtime.http_port}.token").read_text(encoding="ascii").strip()
+            stream = iter_events("127.0.0.1", cfg.runtime.event_port, token, board_id=cfg.board)
+            pending = asyncio.create_task(asyncio.to_thread(next, stream))
+            await asyncio.sleep(0.05)
+            await asyncio.to_thread(request, cfg, "status")
+            event = await asyncio.wait_for(pending, 2)
+            assert event["event_type"] == "agent_request"
+            with pytest.raises(PermissionError):
+                await asyncio.to_thread(lambda: next(iter_events(
+                    "127.0.0.1", cfg.runtime.event_port, "wrong-token", board_id=cfg.board)))
+            await asyncio.to_thread(request, cfg, "stop")
+            await asyncio.wait_for(daemon, 3)
+        finally:
+            daemon.cancel()
+            await asyncio.gather(daemon, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_http_service_status_and_stop(tmp_path):

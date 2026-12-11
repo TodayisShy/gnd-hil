@@ -3,6 +3,7 @@ import hmac
 import json
 import secrets
 import os
+import time
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,14 +12,13 @@ from uuid import uuid4
 from gnd.build.builder import validate_elf
 from gnd.build.doctor import doctor
 from gnd.daemon.agent_tools import TOOLS, AgentBench
-from gnd.daemon.ipc import HOST, token_path
+from gnd.daemon.ipc import HOST, authorized_bearer, token_path
 from gnd.daemon.ipc import request as request
 from gnd.daemon.session import BoardSession
 from gnd.harbor.timing import Recorder
 from gnd.hygiene import clean_payload, redact
 from gnd.uart.client import Mirror
 from gnd.uart.script import load_script
-from gnd.daemon.events import Event
 
 MAX_BODY = 65536
 
@@ -148,11 +148,13 @@ async def serve(cfg, *, board=None, ready=None):
                 raw = await reader.readuntil(b"\r\n\r\n")
                 start, *header_lines = raw.decode("ascii").split("\r\n")
                 method, path, protocol = start.split()
-                headers = dict(line.lower().split(":", 1) for line in header_lines if line)
+                headers = {name.strip().lower(): value.strip()
+                           for name, value in (line.split(":", 1) for line in header_lines if line)}
                 if method != "POST" or protocol not in {"HTTP/1.0", "HTTP/1.1"}:
                     raise ValueError("expected HTTP POST")
                 # Header names are case-insensitive. The generated token is lower-case hex.
-                if not hmac.compare_digest(headers.get("authorization", "").strip(), "bearer " + token):
+                if not authorized_bearer(headers.get("authorization", ""), token):
+                    status = "401 Unauthorized"
                     raise ValueError("invalid IPC authorization")
                 length = int(headers.get("content-length", "0"))
                 if not 0 < length <= MAX_BODY:
@@ -189,20 +191,24 @@ async def serve(cfg, *, board=None, ready=None):
                     value = await connected_request(reader, change_uart_lease())
                 else:
                     board_id = cfg.for_board(data.get("board_id") if route in TOOLS else None).board
-                    budget = 115.0
+                    budget = selected.runtime.max_operation_timeout_s
                     if route == "api/v1/uart/script":
                         script = load_script({"steps": data.get("steps")})
                         data = {"board_id": board_id, "script": script}
-                        budget = min(115.0, script.budget + 5)
+                        budget = min(selected.runtime.max_operation_timeout_s, script.budget + 5)
                     elif route in {"interact_and_watch", "swd_mailbox_write"}:
-                        budget = 35.0
+                        budget = selected.runtime.max_operation_timeout_s
                     deadline = asyncio.get_running_loop().time() + budget
                     holder = f"{route}:{uuid4().hex}"
                     async def execute():
                         async with bench.request_lease(board_id, deadline, holder=holder):
                             data["operation_id"] = holder
                             if route in TOOLS:
+                                dispatch_started = time.perf_counter()
                                 value = await bench.dispatch(route, data)
+                                if isinstance(value, dict):
+                                    value.setdefault("timing_ms", {})["dispatch"] = round(
+                                        (time.perf_counter() - dispatch_started) * 1000, 3)
                                 bench.events.emit(operation_id=holder, channel="system", direction="meta",
                                                   event_type="command_completed", data={"route": route, "ok": True})
                                 return value
@@ -243,7 +249,9 @@ async def serve(cfg, *, board=None, ready=None):
                 name.strip().lower(): value.strip()
                 for name, value in (line.split(":", 1) for line in raw.decode("ascii").split("\r\n")[1:] if line)
             }
-            if headers.get("authorization", "").strip() != "bearer " + token:
+            if not authorized_bearer(headers.get("authorization", ""), token):
+                writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
                 raise ValueError("invalid event stream authorization")
             query = headers.get("x-gnd-since", "0")
             channels = headers.get("x-gnd-channel")

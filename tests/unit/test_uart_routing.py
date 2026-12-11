@@ -67,6 +67,40 @@ def test_uart_half_line_flush_wakes_after_150ms():
     asyncio.run(scenario())
 
 
+def test_uart_events_aggregate_fragmented_rx_lines_and_flush_prompt():
+    emitted = []
+
+    class Connection:
+        in_waiting = 0
+
+        def __init__(self):
+            self.reads = deque([b"e", b"k\n", b"prompt>"])
+
+        def read(self, _size):
+            if self.reads:
+                return self.reads.popleft()
+            return b""
+
+        def close(self):
+            pass
+
+    async def scenario():
+        uart = UartClient(SerialConfig(port="COM11", baudrate=115200, timeout_s=0.01),
+                          factory=lambda *_args, **_kwargs: Connection(),
+                          event_sink=lambda _op, kind, _direction, data: emitted.append((kind, data)))
+        await uart.start()
+        try:
+            await asyncio.sleep(0.25)
+        finally:
+            await uart.close()
+
+    asyncio.run(scenario())
+    chunks = [data["chunk"] for kind, data in emitted if kind == "uart_rx"]
+    assert "ek\n" in chunks
+    assert "prompt>" in chunks
+    assert "e" not in chunks
+
+
 def test_script_validation_and_failure_policy():
     script = load_script({"steps": [
         {"send": "A", "expect_regex": "OK", "timeout_s": 1, "delay_ms": 2, "on_fail": "continue"},

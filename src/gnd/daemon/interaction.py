@@ -12,7 +12,7 @@ class InteractionStep(BaseModel):
     command: str | None = None
     hz: int | None = Field(default=None, ge=1, le=20)
     wait_pattern: str | None = None
-    timeout_s: float | None = Field(default=None, gt=0, le=30)
+    timeout_s: float | None = Field(default=None, gt=0, le=600)
 
     @model_validator(mode="after")
     def validate_channel(self):
@@ -39,7 +39,7 @@ class InteractionStep(BaseModel):
 def parse_steps(data):
     if data.get("steps") is None:
         return [InteractionStep.model_validate(
-            {k: v for k, v in data.items() if k not in {"board_id", "steps"}}
+            {k: v for k, v in data.items() if k not in {"board_id", "steps", "operation_id"}}
         )], False
     if any(data.get(key) is not None for key in ("channel", "command", "hz", "wait_pattern", "timeout_s")):
         raise ValueError("use steps or a single command")
@@ -47,6 +47,6 @@ def parse_steps(data):
     if not isinstance(items, list) or not 1 <= len(items) <= 16:
         raise ValueError("steps must contain 1..16 commands")
     steps = [InteractionStep.model_validate(item) for item in items]
-    if sum(step.timeout for step in steps) > 30:
-        raise ValueError("batch timeout budget exceeds 30 seconds")
+    if sum(step.timeout for step in steps) > 600:
+        raise ValueError("batch timeout budget exceeds 600 seconds")
     return steps, True

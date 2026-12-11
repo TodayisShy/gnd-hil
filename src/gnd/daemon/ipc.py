@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import socket
@@ -136,3 +137,7 @@ async def async_request(cfg, route: str, **data):
         raise RuntimeError(result["error"])
     Operation.model_validate(result["operation"])
     return result
+def authorized_bearer(value: str, token: str) -> bool:
+    scheme, separator, presented = value.strip().partition(" ")
+    return bool(separator and scheme.casefold() == "bearer"
+                and hmac.compare_digest(presented, token))

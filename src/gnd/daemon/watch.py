@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -10,10 +12,13 @@ def format_event(event: dict) -> str:
     clock = timestamp.strftime("%H:%M:%S")
     labels = {"agent": "AGENT", "ssh": "SSH", "uart": "UART", "system": "DONE"}
     label = labels[event["channel"]]
+    if event["channel"] == "uart":
+        label = "UART>" if event.get("direction") == "tx" else "UART<"
     data = event.get("data")
     if isinstance(data, dict):
         if "chunk" in data:
-            summary = str(data["chunk"]).replace("\r", "").replace("\n", " ").strip()
+            summary = str(data["chunk"]).replace("\r", "")
+            return "\n".join(f"{clock} {label:<5} {line}" for line in summary.splitlines() or [""])
         elif "operation" in data:
             summary = f"operation={data['operation']}"
         elif "returncode" in data:
@@ -31,7 +36,12 @@ def iter_events(host: str, port: int, token: str, *, since: int = 0, channel: st
     if board_id is not None:
         headers["X-GND-Board"] = board_id
     request = Request(f"http://{host}:{port}/events", headers=headers)
-    with urlopen(request, timeout=30) as response:
-        for line in response:
-            if line.strip():
-                yield json.loads(line)
+    try:
+        with urlopen(request, timeout=30) as response:
+            for line in response:
+                if line.strip():
+                    yield json.loads(line)
+    except HTTPError as exc:
+        if exc.code == 401:
+            raise PermissionError("event stream authentication failed") from exc
+        raise
