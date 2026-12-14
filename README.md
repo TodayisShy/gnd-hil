@@ -61,3 +61,16 @@ codex mcp add gnd -- (Get-Command python).Source -m gnd.mcp
 ~~~
 
 Start an agent session with `inspect_bench` using board ID `stm32h743vgt6`. Cursor can use the same Python stdio entry point through its MCP configuration. Stop the daemon with `gnd daemon --stop` when the bench is idle. [MCP and script setup](docs/MCP_SETUP.md)
+## Quick Linux bench setup
+
+Generate an external, placeholder-only bench directory before connecting a target.
+
+```powershell
+gnd init --profile linux-soc-ssh --output .\bench --board-id linux-board-01
+gnd --config .\bench\config.yaml daemon start
+gnd --config .\bench\config.yaml watch --board linux-board-01
+```
+
+Linux SSH boards can use `transfer_mode: scp` or `transfer_mode: nfs`. NFS pushes
+copy to a temporary file and atomically replace the destination. The SCP path
+uses the configured SSH host key file and long operation timeout.

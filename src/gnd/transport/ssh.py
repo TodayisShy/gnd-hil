@@ -16,6 +16,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from gnd.config import SSHConfig
+from gnd.transport.files import NfsFileTransfer
 from gnd.uart.client import UartClient
 
 _ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\Z")
@@ -248,7 +249,8 @@ class SshAdapter:
         known_hosts: Path | None = None, remote_root: str = "/tmp/gnd-hil",
         artifact_root: Path | None = None, multiplex: bool | None = None,
         connect_timeout_s: float = 3, runner: ProcessRunner = run_process,
-        event_sink=None,
+        event_sink=None, transfer_mode: str = "scp", nfs_root: Path | None = None,
+        uart_init_cols: int | None = None,
     ):
         if not _ALIAS.fullmatch(alias) or alias.isdecimal():
             raise ValueError("SSH target must be a configured alias")
@@ -262,6 +264,9 @@ class SshAdapter:
         self.multiplex = os.name != "nt" if multiplex is None else multiplex
         self.runner = runner
         self.event_sink = event_sink
+        self.transfer_mode = transfer_mode
+        self.nfs_root = nfs_root
+        self.uart_init_cols = uart_init_cols
         self._options = [
             "BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
             "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "ProxyCommand=none",
@@ -280,10 +285,13 @@ class SshAdapter:
 
     @classmethod
     def from_config(cls, config: SSHConfig, uart: UartClient, **kwargs) -> SshAdapter:
+        uart_init_cols = kwargs.pop("uart_init_cols", None)
         return cls(
             config.alias, uart, known_hosts=config.known_hosts,
             remote_root=config.remote_root, multiplex=config.multiplex,
-            connect_timeout_s=config.connect_timeout_s, **kwargs,
+            connect_timeout_s=config.connect_timeout_s,
+            transfer_mode=config.transfer_mode, nfs_root=config.nfs_root,
+            uart_init_cols=uart_init_cols, **kwargs,
         )
 
     @staticmethod
@@ -313,6 +321,9 @@ class SshAdapter:
                     # Validate before taking ownership of the UART.
                     self._argv("ssh")
                 await self.uart.start()
+                if self.uart_init_cols:
+                    with suppress(OSError, RuntimeError):
+                        await self.uart.write(f"stty cols {self.uart_init_cols}\n".encode("ascii"))
             except BaseException:
                 if self._socket_dir is not None:
                     self._socket_dir.cleanup()
@@ -474,6 +485,22 @@ class SshAdapter:
 
     async def system_health(self, *, timeout: float = 10) -> dict:
         return await self.run("system_health", timeout=timeout)
+
+    async def push_file(self, local_path: Path, remote_path: str, *, timeout: float = 600,
+                        operation_id: str | None = None) -> dict:
+        local = local_path.resolve(strict=True)
+        operation_id = operation_id or uuid4().hex
+        if self.transfer_mode == "nfs" and self.nfs_root is not None:
+            return NfsFileTransfer(self.nfs_root, event_sink=lambda event: self._emit_event(
+                operation_id, event["event_type"], "meta", event["data"]
+            )).push(local, remote_path, operation_id=operation_id)
+        destination = _remote_path(remote_path)
+        started = time.perf_counter()
+        result = await self.runner([*self._argv("scp"), "-B", "--", str(local),
+                                    f"{self.alias}:{self.remote_root / destination}"], timeout=timeout)
+        _check(result, "SCP")
+        return {"mode": "scp", "bytes": local.stat().st_size, "destination": remote_path,
+                "elapsed_s": round(time.perf_counter() - started, 3)}
 
     async def deploy(
         self, local_path: Path, remote_path: str | None = None, *, timeout: float = 60,

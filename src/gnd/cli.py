@@ -131,6 +131,11 @@ def run(cfg, args, journal):
             except (OSError, TimeoutError):
                 time.sleep(0.1)
         return {"sequence": cursor}
+    if command == "init":
+        from gnd.init import initialize_bench
+
+        output = initialize_bench(args.profile, args.output, args.board_id)
+        return {"output": str(output), "next": f"gnd --config {output / 'config.yaml'} daemon start"}
     if command == "new-task":
         from gnd.harbor.task import new_task
 
@@ -188,6 +193,10 @@ def main(argv=None):
     watch.add_argument("--since", type=int, default=0)
     watch.add_argument("--channel", choices=("all", "ssh", "uart", "agent"), default="all")
     watch.add_argument("--config", dest="watch_config", type=Path, default=None)
+    init = subs.add_parser("init")
+    init.add_argument("--profile", choices=("linux-soc-ssh", "linux-soc-uart", "stm32"), required=True)
+    init.add_argument("--output", type=Path, required=True)
+    init.add_argument("--board-id", default="linux-board-01")
     task = subs.add_parser("new-task")
     task.add_argument("task_id", nargs="?", default=TASK_ID)
     firmware = subs.add_parser("build-and-flash")
@@ -217,6 +226,7 @@ def main(argv=None):
             "build-and-flash": "build", "send-and-measure": "verify", "read-regs": "verify",
             "run-baseline": "verify", "export-harbor": "export",
             "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop", "watch": "agent_loop",
+            "init": "env_setup",
         }[args.command]
         if args.journal and args.command in {"build-and-flash", "send-and-measure", "read-regs"}:
             phase = "agent_loop"

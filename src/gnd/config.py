@@ -80,6 +80,8 @@ class SSHConfig(Model):
     remote_root: str = "/tmp/gnd-hil"
     multiplex: bool | None = None
     connect_timeout_s: float = Field(default=1, gt=0, le=2)
+    transfer_mode: Literal["scp", "nfs"] = "scp"
+    nfs_root: Path | None = None
 
     @field_validator("alias")
     @classmethod
@@ -125,6 +127,7 @@ class BoardConfig(Model):
     binding: BoardBinding = Field(default_factory=BoardBinding)
     shell_prompt: str | None = None
     uart_echo: bool | None = None
+    uart_init_cols: int | None = Field(default=None, ge=40, le=1000)
 
     @model_validator(mode="after")
     def validate_probe_binding(self):

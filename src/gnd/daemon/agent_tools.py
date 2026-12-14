@@ -53,6 +53,11 @@ class UartOnlySession:
 
     async def start(self):
         await self.uart.start()
+        if getattr(self.config, "uart_init_cols", None):
+            try:
+                await self.uart.write(f"stty cols {self.config.uart_init_cols}\n".encode("ascii"))
+            except (OSError, RuntimeError):
+                pass
 
     async def close(self):
         await self.uart.close()
@@ -152,6 +157,7 @@ class AgentBench:
             known_hosts = cfg.ssh.known_hosts or cfg.root / ".gnd" / f"known_hosts_{board_id}"
             device = SshAdapter.from_config(cfg.ssh.model_copy(update={"known_hosts": known_hosts}), uart,
                                              artifact_root=self.artifacts,
+                                             uart_init_cols=cfg.uart_init_cols,
                                              event_sink=lambda operation_id, event_type, direction, data:
                                              self.events.emit(operation_id=operation_id, channel="ssh",
                                                               direction=direction, event_type=event_type, data=data,
