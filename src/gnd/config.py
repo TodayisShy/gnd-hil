@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARD_ID = r"[a-z0-9][a-z0-9-]*"
-RecipeId = Literal["mcu-cortex-m", "linux-soc-ssh", "linux-soc-uart", "jtag-generic"]
+RecipeId = Literal["generic-elf-uart", "mcu-cortex-m", "linux-soc-ssh", "linux-soc-uart", "jtag-generic"]
 
 
 EXPECTED_SCHEMA_SNIPPET = """schema_version: 1
@@ -66,6 +66,7 @@ class ProbeConfig(Model):
     target: str
     frequency_hz: int = Field(gt=0)
     reset_type: Literal["hw", "sysresetreq"]
+    chip_erase: Literal["sector", "auto", "chip"] = "sector"
     pack_version: str
     pack_path: Path | None = None
     cli_path: Path | None = None
@@ -118,8 +119,13 @@ class DiscoveryToolConfig(Model):
 
 
 class BoardConfig(Model):
-    recipe: RecipeId = "mcu-cortex-m"
+    recipe: RecipeId = "generic-elf-uart"
     profile: str | None = None
+    policy: str | None = Field(default=None, pattern=r"^[a-z0-9_-]+$")
+    nrst_wired: bool | None = Field(default=None, strict=True)
+    clock_hz: int | None = Field(default=None, gt=0, strict=True)
+    boot_regex: str | None = Field(default=None, min_length=1)
+
     serial: SerialConfig | None = None
     toolchain: Toolchain | None = None
     probe: ProbeConfig | None = None
@@ -128,6 +134,23 @@ class BoardConfig(Model):
     shell_prompt: str | None = None
     uart_echo: bool | None = None
     uart_init_cols: int | None = Field(default=None, ge=40, le=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_profile(cls, data):
+        if isinstance(data, dict) and "recipe" not in data and data.get("profile"):
+            return {**data, "recipe": "mcu-cortex-m"}
+        return data
+
+    @field_validator("boot_regex")
+    @classmethod
+    def check_regex(cls, value):
+        if value:
+            try:
+                re.compile(value.encode())
+            except re.error as exc:
+                raise ValueError("invalid boot_regex") from exc
+        return value
 
     @model_validator(mode="after")
     def validate_probe_binding(self):

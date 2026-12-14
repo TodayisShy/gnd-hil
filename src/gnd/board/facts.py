@@ -42,6 +42,7 @@ class SafetyFacts(Model):
 
 class BoardFactRecord(Model):
     schema_version: Literal[2] = 2
+    nrst_wired: bool | None = Field(default=None, strict=True)
     mcu: str | None = Field(default=None, min_length=1)
     clock_hz: int | None = Field(default=None, gt=0, strict=True)
     target: str | None = Field(default=None, min_length=1)
@@ -93,9 +94,14 @@ class BoardFacts(BoardFactRecord):
         return self
 
 
-def load_board(config: Config) -> tuple[BoardFacts, Profile]:
+def load_board(config: Config) -> tuple[BoardFacts, Profile | None]:
     path = Path(config.root, "boards", config.board, "board_facts.yaml")
-    facts = BoardFacts.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if config.clock_hz is not None and isinstance(data, dict):
+        data["clock_hz"] = config.clock_hz
+    facts = BoardFacts.model_validate(data)
+    if config.recipe == "generic-elf-uart" and config.profile is None:
+        return facts, None
     if config.profile not in facts.profiles:
         raise ValueError(f"unknown profile: {config.profile}")
     return facts, facts.profiles[config.profile]

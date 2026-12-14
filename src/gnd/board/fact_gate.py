@@ -141,13 +141,15 @@ def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: 
             missing.append("runtime.serial")
     if mode == "readonly" and recipe.id.startswith("linux-soc"):
         return missing
-    if recipe.id == "mcu-cortex-m":
+    if recipe.transport == "swd+uart":
         if not cfg.probe or board.get("probe_status") in {"missing", "ambiguous"}:
             missing.append("runtime.probe")
         if cfg.probe:
             tool = "pyocd" if cfg.probe.backend == "pyocd" else "stm32_programmer"
             if not available(tool):
                 missing.append(f"tools.{tool}")
+        if recipe.id == "generic-elf-uart":
+            return missing
         if not cfg.toolchain:
             missing.append("runtime.toolchain")
         else:
@@ -200,6 +202,8 @@ def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | No
         errors = [{"field": "board_facts.yaml", "type": type(exc).__name__}]
         facts = BoardFactRecord()
     data = facts.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+    if cfg.clock_hz is not None:
+        data["clock_hz"] = cfg.clock_hz
     missing = [field for field in selected.required_facts
                if _fact_value(data, field) is None or _fact_value(data, field) == {}]
     if mode == "readonly" and selected.id.startswith("linux-soc"):

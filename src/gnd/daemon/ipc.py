@@ -9,7 +9,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from gnd.harbor.timing import Operation
+from gnd.timing import Operation
 
 HOST = "127.0.0.1"
 LOCAL_HTTP = build_opener(ProxyHandler({}))

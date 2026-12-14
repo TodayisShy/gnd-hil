@@ -96,6 +96,10 @@ class UartClient:
         self._event_flush_task: asyncio.Task | None = None
 
     def set_operation(self, operation_id: str | None):
+        if self.operation_id != operation_id and self._event_rx_buffer:
+            data = bytes(self._event_rx_buffer)
+            self._event_rx_buffer.clear()
+            self._emit_event("uart_rx", "rx", {"chunk": data.decode("utf-8", "replace"), "bytes": len(data)})
         self.operation_id = operation_id
 
     def _emit_event(self, event_type, direction, data):
@@ -263,5 +267,5 @@ class UartClient:
                 self.changed.clear()
                 match = pattern.search(protocol.text(self.ring.since(cursor)))
                 if match:
-                    return match.group().strip().decode("ascii")
+                    return match.group().strip().decode("utf-8", "replace")
                 await self.changed.wait()

@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -7,7 +6,7 @@ from uuid import uuid4
 
 from gnd.board.fact_gate import fact_gate
 from gnd.board.svd import decode_register
-from gnd.build.builder import build
+from gnd.recipes import MCU_RECIPES
 from gnd.build.doctor import doctor
 from gnd.daemon.locks import finish_in_thread
 from gnd.daemon.session import BoardSession
@@ -19,22 +18,16 @@ from gnd.diagnostics import (
     analyze_map,
     inspect_dma_cache,
     read_fault_context,
-    read_memory_crc,
 )
-from gnd.diagnostics.memory import region_for_span
 from gnd.diagnostics.fault import symbolize_fault_context
 from gnd.discovery import resolve_serial_port, scan
-from gnd.harbor.task import copy_verifier_sources
-from gnd.harbor.timing import Recorder
-from gnd.hygiene import compiler_diagnostics
+from gnd.timing import Recorder
 from gnd.probe.mailbox import prove_mailbox_symbol, swd_mailbox_write
 from gnd.transport.pool import TransportPool
 from gnd.transport.recovery import RecoveryController
 from gnd.transport.ssh import SshAdapter, cross_build
 from gnd.uart.client import UartClient
 from gnd.uart.script import run_script_steps
-from gnd.verify.evidence import write_json
-from gnd.verify.dma_task import verify_dma_task
 
 TOOLS = {"inspect_bench", "build_and_deploy", "interact_and_watch", "diagnose_target",
          "verify_gate", "recover", "swd_mailbox_write", "api/v1/uart/script"}
@@ -99,7 +92,7 @@ class AgentBench:
         self.artifacts = self.cfg.root / ".gnd" / "linux-build"
         self.claimed_ports = {}
         self.claimed_probes = {}
-        self.primary_mcu = self.cfg.recipe == "mcu-cortex-m"
+        self.primary_mcu = self.cfg.recipe in MCU_RECIPES
         if self.primary_mcu and self.cfg.serial:
             self.claimed_ports[self.cfg.serial.port.casefold()] = self.cfg.board
         if self.primary_mcu and self.cfg.probe:
@@ -127,6 +120,7 @@ class AgentBench:
     def status_summary(self, board_id=None):
         if self.primary_mcu and (board_id is None or board_id == self.cfg.board):
             result = self.primary.status()
+            result["lease_holder"] = self.lease_holders.get(self.cfg.board)
             result["events"] = self.events.metrics()
             return result
         boards = self.pool.snapshot()
@@ -164,8 +158,9 @@ class AgentBench:
                                                               board_id=cfg.board))
         elif cfg.recipe == "linux-soc-uart":
             device = UartOnlySession(cfg, event_sink=event_sink)
-        elif cfg.recipe == "mcu-cortex-m" and cfg.probe:
+        elif cfg.recipe in MCU_RECIPES and cfg.probe:
             device = BoardSession(cfg)
+            device.uart.event_sink = event_sink
         else:
             raise ValueError(f"{cfg.recipe} requires a configured runnable backend")
         self.claimed_ports[cfg.serial.port.casefold()] = board_id
@@ -215,7 +210,6 @@ class AgentBench:
         return path
 
     async def _deploy(self, cfg, device, data):
-        start = time.perf_counter()
         if isinstance(device, SshAdapter):
             source = self._source(data["source_dir"], directory=False)
             artifact = self.artifacts / cfg.board / uuid4().hex / source.stem
@@ -223,22 +217,7 @@ class AgentBench:
                 raise ValueError("configure the Linux cross compiler")
             await cross_build(cfg.ssh.cross_compiler, source, artifact)
             return await device.deploy(artifact)
-        source = self._source(data["source_dir"])
-        try:
-            async with self.build_lock:
-                key = hashlib.sha256(str(source).encode()).hexdigest()[:16]
-                stage = cfg.root / ".gnd" / "agent-build-sources" / cfg.board / key
-                await finish_in_thread(copy_verifier_sources, cfg, source, stage)
-                elf = await finish_in_thread(build, cfg, stage, device.recorder)
-        except (RuntimeError, ValueError) as exc:
-            return {"status": "BUILD_FAILED", "diagnostics": compiler_diagnostics(str(exc)),
-                    "build_log": str(exc)}
-        flashed = await device.flash(elf, diagnose_silent=True)
-        if data.get("compact") and flashed["boot_state"] == "MCU_RUNNING":
-            return {"ok": True, "boot": flashed["boot_state"],
-                    "flash_kb": round(elf.with_suffix(".bin").stat().st_size / 1024, 2),
-                    "elapsed_s": round(time.perf_counter() - start, 3)}
-        return {"elf": str(elf), **flashed}
+        return await device.policy.deploy(self, cfg, device, data)
 
     async def _interact(self, device, data):
         steps, batch = parse_steps(data)
@@ -407,7 +386,7 @@ class AgentBench:
             async with device.lease.write(), device.bus:
                 context = await device._probe_call(capture)
                 elf = device.current_elf
-            if elf is not None:
+            if elf is not None and device.config.toolchain:
                 context = await asyncio.to_thread(symbolize_fault_context, context, elf,
                     addr2line_for_gcc(device.config.toolchain.arm_none_eabi_gcc))
             reason = context["summary"]
@@ -428,59 +407,9 @@ class AgentBench:
         raise ValueError(f"unknown diagnostic mode: {mode}")
 
     async def _verify(self, cfg, device, spec, *, compact=False):
-        start = time.perf_counter()
         if not isinstance(device, BoardSession):
             raise ValueError("this verifier requires an MCU SWD session")
-        if spec.get("kind", "pc13-frequency") not in {"pc13-frequency", "memory-crc32", "dma-cache-copy"}:
-            raise ValueError("unknown verifier primitive")
-        if spec.get("kind") == "memory-crc32":
-            address, length, crc = (spec.get(key) for key in ("address", "length", "expected_crc32"))
-            if (type(address) is not int or type(length) is not int or type(crc) is not int
-                    or not 0 < length <= 65536 or not 0 <= crc <= 0xFFFFFFFF
-                    or region_for_span(device.board.memory, address, length) is None):
-                raise ValueError("memory CRC requires a valid board span of 1–65536 bytes and an expected CRC32")
-        source = self._source(spec["source_dir"])
-        run = cfg.root / "runs" / "verify-gate" / uuid4().hex
-        staged = run / "source"
-        await finish_in_thread(copy_verifier_sources, cfg, source, staged)
-        elf = await finish_in_thread(build, cfg, staged, device.recorder, clean_dir=run / "clean-build")
-        if spec.get("kind") == "dma-cache-copy":
-            async with device.lease.write(), device.bus:
-                with device.recorder.span("verifier.dma.flash", "flash"):
-                    flashed = await device._flash_locked(elf, device.uart.ring.cursor)
-                with device.recorder.span("verifier.dma.readback", "verify"):
-                    result = await device._probe_call(verify_dma_task, device.probe, device.board.memory)
-                result["flash"] = flashed
-                passed = result["passed"] and flashed["boot"].startswith("[BOOT_OK] STM32H743_DMA_READY")
-        elif spec.get("kind") == "memory-crc32":
-            async with device.lease.write(), device.bus:
-                flashed = await device._flash_locked(elf, device.uart.ring.cursor)
-                if flashed["boot_state"] != "MCU_RUNNING":
-                    raise RuntimeError(f"verification target boot state: {flashed['boot_state']}")
-                result = await device._probe_call(
-                    lambda: read_memory_crc(device.probe, spec["address"], spec["length"],
-                                            device.board.memory, expected_crc32=spec["expected_crc32"])
-                )
-                passed = result["pass"]
-        else:
-            result = await device.verify(elf)
-            passed = all(
-                sample["mode"] == "swd_idr"
-                and sample["sample_rate_hz"] >= device.profile.min_sample_rate_hz
-                and sample["error_pct"] is not None
-                and sample["error_pct"] <= device.profile.error_limit_pct
-                for sample in result["samples"]
-            )
-        path = run / "evidence.json"
-        elf_sha256 = await asyncio.to_thread(lambda: hashlib.sha256(elf.read_bytes()).hexdigest())
-        write_json(path, {"passed": bool(passed), "elf_sha256": elf_sha256, "reading": result,
-                          "board": cfg.board, "session_id": device.id})
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if compact and passed:
-            return {"ok": True, "passed": True, "run_id": run.name,
-                    "elapsed_s": round(time.perf_counter() - start, 3)}
-        return {"passed": bool(passed), "reading": result, "evidence_path": str(path),
-                "evidence_sha256": digest, "elf_sha256": elf_sha256}
+        return await device.policy.verify_gate(self, cfg, device, spec, compact=compact)
 
     async def dispatch(self, route, data):
         cfg = self.cfg.for_board(data.get("board_id"))

@@ -8,8 +8,8 @@ from uuid import uuid4
 
 from gnd.config import ConfigError, ROOT, load_config
 from gnd.daemon.ipc import request
-from gnd.harbor.task import BASELINE_REWARD, TASK_ID
-from gnd.harbor.timing import Recorder
+from gnd.init import PROFILES, initialize_bench
+from gnd.timing import Recorder
 
 
 def emit(payload):
@@ -24,6 +24,22 @@ def run(cfg, args, journal):
         journal.append(response["operation"])
         return response["data"]
 
+    if command == "flash-elf":
+        return remote("flash", board_id=args.board, elf=str(args.elf.expanduser().resolve()),
+                      verify=args.verify, sector_erase=args.sector_erase)
+    if command == "reset":
+        return remote("reset", board_id=args.board, mode=args.mode)
+    if command == "uart":
+        return remote(args.action + "_uart", board_id=args.board)
+    if command == "peek":
+        if args.format == "u32" and args.length % 4:
+            raise ValueError("u32 length must be a multiple of four bytes")
+        result = remote("peek", board_id=args.board, addr=args.addr, length=args.length)
+        if args.format == "u32":
+            import struct
+            block = bytes.fromhex(result.pop("hex"))
+            result["u32"] = [word for word, in struct.iter_unpack("<I", block)]
+        return result
     if command == "doctor":
         name = args.recipe or cfg.recipe
         if name != "mcu-cortex-m":
@@ -132,8 +148,6 @@ def run(cfg, args, journal):
                 time.sleep(0.1)
         return {"sequence": cursor}
     if command == "init":
-        from gnd.init import initialize_bench
-
         output = initialize_bench(args.profile, args.output, args.board_id)
         return {"output": str(output), "next": f"gnd --config {output / 'config.yaml'} daemon start"}
     if command == "new-task":
@@ -164,6 +178,7 @@ def run(cfg, args, journal):
 
         return run_baseline(cfg, args.task_id, args.mode, args.agent_source, args.agent_journal)
     if command == "export-harbor":
+        from gnd.harbor.task import BASELINE_REWARD
         from gnd.harbor.export import export_harbor
 
         return export_harbor(cfg, args.task_id, {mode: getattr(args, mode) for mode in BASELINE_REWARD}, journal)
@@ -193,12 +208,25 @@ def main(argv=None):
     watch.add_argument("--since", type=int, default=0)
     watch.add_argument("--channel", choices=("all", "ssh", "uart", "agent"), default="all")
     watch.add_argument("--config", dest="watch_config", type=Path, default=None)
+    flash = subs.add_parser("flash-elf")
+    flash.add_argument("elf", type=Path)
+    flash.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True)
+    flash.add_argument("--sector-erase", action="store_true")
+    reset = subs.add_parser("reset")
+    reset.add_argument("--mode", choices=("auto", "sysresetreq", "nrst"), default="auto")
+    peek = subs.add_parser("peek")
+    peek.add_argument("addr", type=lambda s: int(s, 0))
+    peek.add_argument("length", type=lambda s: int(s, 0))
+    peek.add_argument("--format", choices=("hex", "u32", "raw"), default="hex")
+    uart = subs.add_parser("uart")
+    uart.add_argument("action", choices=("release", "acquire"))
+    for action in (flash, reset, peek, uart):
+        action.add_argument("--board")
+        action.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     init = subs.add_parser("init")
-    init.add_argument("--profile", choices=("linux-soc-ssh", "linux-soc-uart", "stm32"), required=True)
+    init.add_argument("--profile", choices=sorted(PROFILES), required=True)
     init.add_argument("--output", type=Path, required=True)
     init.add_argument("--board-id", default="linux-board-01")
-    task = subs.add_parser("new-task")
-    task.add_argument("task_id", nargs="?", default=TASK_ID)
     firmware = subs.add_parser("build-and-flash")
     firmware.add_argument("source", type=Path)
     measure = subs.add_parser("send-and-measure")
@@ -207,18 +235,16 @@ def main(argv=None):
     script = subs.add_parser("run-script")
     script.add_argument("steps", type=Path)
     script.add_argument("--board", help="logical board ID")
-    baseline = subs.add_parser("run-baseline")
-    baseline.add_argument("mode", choices=BASELINE_REWARD)
-    baseline.add_argument("--task-id", default=TASK_ID)
-    baseline.add_argument("--agent-source", type=Path)
-    baseline.add_argument("--agent-journal", type=Path)
-    export = subs.add_parser("export-harbor")
-    export.add_argument("--task-id", default=TASK_ID)
-    for mode in BASELINE_REWARD:
-        export.add_argument(f"--{mode}", required=True)
+    from importlib.util import find_spec
+    if find_spec("gnd.harbor") is not None:
+        from gnd.harbor.cli import register
+        register(subs)
     args = parser.parse_args(argv)
     session_id = uuid4().hex
     try:
+        if args.command == "init":
+            emit(run(None, args, None))
+            return 0
         cfg = load_config(getattr(args, "watch_config", None) or args.config)
         journal = Recorder(args.journal or cfg.root / ".gnd" / f"cli-{session_id}.jsonl", session_id)
         phase = {
@@ -226,13 +252,16 @@ def main(argv=None):
             "build-and-flash": "build", "send-and-measure": "verify", "read-regs": "verify",
             "run-baseline": "verify", "export-harbor": "export",
             "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop", "watch": "agent_loop",
-            "init": "env_setup",
+            "init": "env_setup", "flash-elf": "flash", "reset": "flash", "peek": "verify", "uart": "env_setup",
         }[args.command]
         if args.journal and args.command in {"build-and-flash", "send-and-measure", "read-regs"}:
             phase = "agent_loop"
         with journal.span(f"cli.{args.command}", phase) as operation:
             result = run(cfg, args, journal)
             operation.response_bytes = len(json.dumps(result, ensure_ascii=True).encode("utf-8"))
+        if args.command == "peek" and args.format == "raw":
+            sys.stdout.buffer.write(bytes.fromhex(result["hex"]))
+            return 0
         result["operation"] = operation.operation.model_dump(mode="json")
         result["cli_elapsed_sec"] = time.perf_counter() - start
         emit(result)

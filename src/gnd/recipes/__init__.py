@@ -11,7 +11,10 @@ class Recipe:
     required_facts: tuple[str, ...]
 
 
+MCU_RECIPES = {"mcu-cortex-m", "generic-elf-uart"}
+
 RECIPES = MappingProxyType({
+    "generic-elf-uart": Recipe("generic-elf-uart", "swd+uart", ("mcu", "clock_hz", "safety")),
     "mcu-cortex-m": Recipe(
         "mcu-cortex-m", "swd+uart",
         ("mcu", "clock_hz", "memory.flash", "registers", "profiles", "protected_pins",

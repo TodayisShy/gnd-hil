@@ -9,17 +9,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from gnd.build.builder import validate_elf
+from gnd.recipes import MCU_RECIPES
 from gnd.build.doctor import doctor
 from gnd.daemon.agent_tools import TOOLS, AgentBench
 from gnd.daemon.ipc import HOST, authorized_bearer, token_path
 from gnd.daemon.ipc import request as request
 from gnd.daemon.session import BoardSession
-from gnd.harbor.timing import Recorder
+from gnd.timing import Recorder
 from gnd.hygiene import clean_payload, redact
 from gnd.uart.client import Mirror
 from gnd.uart.script import load_script
 
+PRIMITIVES = {"flash", "peek", "reset"}
 MAX_BODY = 65536
 
 
@@ -38,18 +39,48 @@ async def connected_request(reader, operation):
         await asyncio.gather(work, disconnected, return_exceptions=True)
 
 
+async def primitive(events, board, route, data):
+    operation = data["operation_id"]
+
+    def emit(kind, **details):
+        events.emit(board_id=board.config.board, session_id=board.id, operation_id=operation,
+                    channel="system", direction="meta", event_type=kind, data={"route": route, **details})
+
+    emit("command_started")
+    board.uart.set_operation(operation)
+    try:
+        result = await dispatch(board, route, data)
+        if route == "flash":
+            result["verified"] = data.get("verify", True)
+            result["operation_id"] = operation
+    except BaseException as exc:
+        emit("transport_error", error=type(exc).__name__)
+        emit("command_completed", ok=False)
+        raise
+    finally:
+        board.uart.set_operation(None)
+    emit("command_completed", ok=True, method=result.get("method"),
+         verified=result.get("verified"), boot_state=result.get("boot_state"))
+    return result
+
+
 async def dispatch(board, route, data):
     cfg = board.config
     if route in {"flash", "verify"}:
         elf = Path(data["elf"]).resolve(strict=True)
+        await asyncio.to_thread(board.policy.validate, cfg, elf, route)
         if route == "verify":
-            valid = elf.is_relative_to(cfg.root / "runs") and elf.parent.name == "clean-build"
-        else:
-            valid = elf.is_relative_to(cfg.root / ".gnd" / "dev-build")
-        if not valid or elf.name != "app.elf":
-            raise ValueError("ELF is outside the allowed build directory for this operation")
-        await asyncio.to_thread(validate_elf, elf)
-        return await (board.verify(elf) if route == "verify" else board.flash(elf))
+            return await board.verify(elf)
+        verify, sector = data.get("verify", True), data.get("sector_erase", False)
+        if type(verify) is not bool or type(sector) is not bool:
+            raise ValueError("invalid flash flags")
+        if not verify and board.policy.require_readback:
+            raise ValueError("selected policy requires read-back")
+        return await board.flash(elf, verify=verify, sector_erase=sector)
+    if route == "peek":
+        return await board.peek(data["addr"], data["length"])
+    if route == "reset" and "mode" in data:
+        return await board.reset(data["mode"])
     if route == "reset":
         return await board.flash(None)
     if route == "measure":
@@ -60,7 +91,8 @@ async def dispatch(board, route, data):
         return board.status()
     if route == "cursor":
         events = board.uart.ring.since(data["cursor"])
-        return {**board.status(), "text": board.protocol.text(events).decode("ascii", "replace"),
+        raw = board.protocol.text(events)
+        return {**board.status(), "hex": raw.hex(), "text": raw.decode("utf-8", "replace"),
                 "pulses": board.protocol.pulses(events)}
     if route == "doctor":
         probe_status = await board.probe_healthy() if isinstance(board, BoardSession) else None
@@ -96,7 +128,7 @@ class DiscoveryEndpoint:
 async def serve(cfg, *, board=None, ready=None):
     selected = cfg.for_board()
     if board is None:
-        board = (BoardSession(selected) if selected.recipe == "mcu-cortex-m"
+        board = (BoardSession(selected) if selected.recipe in MCU_RECIPES
                  else DiscoveryEndpoint(selected))
     bench = AgentBench(board)
     await bench.events.start()
@@ -190,7 +222,7 @@ async def serve(cfg, *, board=None, ready=None):
 
                     value = await connected_request(reader, change_uart_lease())
                 else:
-                    board_id = cfg.for_board(data.get("board_id") if route in TOOLS else None).board
+                    board_id = cfg.for_board(data.get("board_id") if route in TOOLS | PRIMITIVES else None).board
                     budget = selected.runtime.max_operation_timeout_s
                     if route == "api/v1/uart/script":
                         script = load_script({"steps": data.get("steps")})
@@ -203,6 +235,11 @@ async def serve(cfg, *, board=None, ready=None):
                     async def execute():
                         async with bench.request_lease(board_id, deadline, holder=holder):
                             data["operation_id"] = holder
+                            if route in PRIMITIVES:
+                                if cfg.for_board(board_id).recipe not in MCU_RECIPES:
+                                    raise ValueError("MCU recipe required")
+                                async with bench.device(board_id) as device:
+                                    return await primitive(bench.events, device, route, data)
                             if route in TOOLS:
                                 dispatch_started = time.perf_counter()
                                 value = await bench.dispatch(route, data)

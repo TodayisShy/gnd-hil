@@ -12,6 +12,10 @@ def format_event(event: dict) -> str:
     clock = timestamp.strftime("%H:%M:%S")
     labels = {"agent": "AGENT", "ssh": "SSH", "uart": "UART", "system": "DONE"}
     label = labels[event["channel"]]
+    if event.get("event_type") == "command_started":
+        label = "START"
+    elif event.get("event_type") == "transport_error":
+        label = "ERROR"
     if event["channel"] == "uart":
         label = "UART>" if event.get("direction") == "tx" else "UART<"
     data = event.get("data")
