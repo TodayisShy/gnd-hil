@@ -12,8 +12,8 @@ from gnd.daemon.ipc import async_request
 class VerifySpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source_dir: str
-    kind: Literal["pc13-frequency", "memory-crc32", "dma-cache-copy"] = "pc13-frequency"
+    source_dir: str | None = None
+    kind: str = Field(min_length=1)
     address: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
     length: int | None = Field(default=None, gt=0, le=65536)
     expected_crc32: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
@@ -77,7 +77,7 @@ def create_server(cfg, dispatch=async_request):
 
     @server.tool()
     async def verify_gate(board_id: str, spec: VerifySpec, details: bool = False) -> dict:
-        """Run an independent clean build and measure physical acceptance criteria."""
+        """Check live memory-crc32 or invoke the configured board policy."""
         return await call("verify_gate", board_id=board_id, spec=spec.model_dump(exclude_none=True), compact=not details)
 
     return server

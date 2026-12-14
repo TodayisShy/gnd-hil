@@ -148,14 +148,6 @@ def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: 
             tool = "pyocd" if cfg.probe.backend == "pyocd" else "stm32_programmer"
             if not available(tool):
                 missing.append(f"tools.{tool}")
-        if recipe.id == "generic-elf-uart":
-            return missing
-        if not cfg.toolchain:
-            missing.append("runtime.toolchain")
-        else:
-            for tool in ("arm_none_eabi_gcc", "cmake", "ninja"):
-                if not available(tool):
-                    missing.append(f"tools.{tool}")
     elif recipe.id == "linux-soc-ssh":
         ssh_unreachable = ((board.get("ssh") or {}).get("status") in {"unreachable", "timeout"}
                            or (mode == "runtime" and cfg.serial is not None))
@@ -208,9 +200,6 @@ def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | No
                if _fact_value(data, field) is None or _fact_value(data, field) == {}]
     if mode == "readonly" and selected.id.startswith("linux-soc"):
         missing = []
-    if selected.id == "mcu-cortex-m" and (not cfg.profile or cfg.profile not in facts.profiles):
-        if "profiles" not in missing:
-            missing.append("profiles")
     if selected.id == "jtag-generic" and facts.probe_interface not in {None, "jtag"}:
         missing.append("probe_interface")
     missing = list(dict.fromkeys([*missing, *(error["field"] for error in errors),

@@ -160,7 +160,7 @@ def test_real_ipc_uart_handoff_and_peek(cfg):
     asyncio.run(scenario())
 
 
-def test_policy_plugin_and_legacy_boundary(cfg, monkeypatch, tmp_path):
+def test_policy_plugin_and_missing_registration(cfg, monkeypatch):
     from gnd.recipes.policy import policy_for
 
     plugin = Mock()
@@ -168,9 +168,8 @@ def test_policy_plugin_and_legacy_boundary(cfg, monkeypatch, tmp_path):
     monkeypatch.setattr("gnd.recipes.policy.entry_points",
                         lambda group, name: [plugin] if (group, name) == ("gnd.policies", "custom") else [])
     assert policy_for(cfg.model_copy(update={"policy": "custom"})) == "installed policy"
-    legacy = policy_for(cfg.model_copy(update={"recipe": "mcu-cortex-m"}))
-    with pytest.raises(ValueError, match="outside"):
-        legacy.validate(cfg, tmp_path / "external.elf", "flash")
+    with pytest.raises(ValueError, match="exactly one"):
+        policy_for(cfg.model_copy(update={"policy": "missing"}))
 
 
 def test_explicit_wiring_and_erase_permissions(cfg, monkeypatch):
@@ -205,3 +204,26 @@ def test_verified_flash_resets_before_readback_and_resumes_only_on_match(cfg, mo
     with pytest.raises(RuntimeError, match="read-back"):
         backend.flash(elf)
     target.resume.assert_not_called()
+
+
+def test_generic_crc_gate_reads_live_memory_without_reflashing(cfg):
+    import zlib
+    from gnd.board.facts import MemoryRange
+
+    probe = Mock(open_count=0)
+    probe.read_memory_block8.return_value = b"data"
+    board = BoardSession(cfg, probe, object())
+    board.board.memory["ram"] = MemoryRange(base=0x20000000, size=4)
+    spec = dict(kind="memory-crc32", address=0x20000000, length=4, expected_crc32=zlib.crc32(b"data"))
+
+    async def scenario():
+        verify = board.policy.verify_gate
+        assert (await verify(None, cfg, board, spec))["passed"]
+        with pytest.raises(ValueError, match="in-range"):
+            await verify(None, cfg, board, {**spec, "length": 5})
+        with pytest.raises(ValueError, match="policy"):
+            await verify(None, cfg, board, {"kind": "unknown"})
+
+    asyncio.run(scenario())
+    probe.read_memory_block8.assert_called_once_with(0x20000000, 4)
+    probe.flash.assert_not_called()

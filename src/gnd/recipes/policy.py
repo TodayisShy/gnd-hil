@@ -58,10 +58,26 @@ class ExternalElfPolicy:
         elf = await finish_in_thread(self.build, cfg, data["source_dir"], device.recorder)
         return {"elf": str(elf), **await device.flash(elf)}
 
-    async def unsupported(self, *args, **kwargs):
-        raise ValueError("this policy has no benchmark verifier")
+    async def verify_gate(self, bench, cfg, device, spec, *, compact=False):
+        from gnd.diagnostics.memory import read_memory_crc, region_for_span
 
-    measure = verify = verify_gate = unsupported
+        if spec.get("kind") != "memory-crc32":
+            raise ValueError("a custom verification kind requires an installed policy")
+        address, length, expected = (spec.get(k) for k in ("address", "length", "expected_crc32"))
+        if (any(type(x) is not int for x in (address, length, expected))
+                or not 1 <= length <= 65536 or not 0 <= expected <= 0xFFFFFFFF
+                or region_for_span(device.board.memory, address, length) is None):
+            raise ValueError("expected an in-range memory span and CRC32")
+        async with device.lease.read(), device.bus:
+            reading = await device._probe_call(lambda: read_memory_crc(
+                device.probe, address, length, device.board.memory, expected_crc32=expected))
+        return {"passed": reading["pass"], "reading": reading}
+
+    async def measure(self, board, hz):
+        raise ValueError("frequency measurement requires a configured policy")
+
+    async def verify(self, board, path):
+        raise ValueError("artifact acceptance requires a configured policy")
 
 
 def policy_for(cfg) -> McuPolicy:
@@ -70,7 +86,4 @@ def policy_for(cfg) -> McuPolicy:
         if len(matches) != 1:
             raise ValueError("expected exactly one installed policy: " + cfg.policy)
         return matches[0].load()()
-    if cfg.recipe == "mcu-cortex-m":
-        from gnd.recipes.bench import BenchPolicy
-        return BenchPolicy()
     return ExternalElfPolicy()

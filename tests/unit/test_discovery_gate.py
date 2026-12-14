@@ -184,7 +184,7 @@ def test_shipped_facts_preserve_phase_one_and_cover_d2_sram():
 
     cfg = load_config()
     facts, profile = load_board(cfg)
-    assert profile.pin == "PC13"
+    assert profile.input_register in facts.registers
     assert facts.memory["d2_sram"].base == 0x30000000
     assert facts.memory["d2_sram"].size == 294912
     report = fact_gate(cfg)

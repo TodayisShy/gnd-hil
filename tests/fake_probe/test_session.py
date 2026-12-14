@@ -7,17 +7,18 @@ from gnd.config import load_config
 from gnd.daemon.locks import HardwareLease
 from gnd.daemon.session import BoardSession
 from gnd.uart.client import ByteRing, Mirror
-from gnd.uart.protocol import PC13Protocol
+from gnd.recipes.policy import TransparentUART
+from types import SimpleNamespace
 
 
 def test_cursor_and_text():
     ring = ByteRing(64)
     mark = ring.cursor
-    ring.append(b"![BO!OT_OK] STM32H743_PC13_READY\n", 1.0)
-    protocol = PC13Protocol()
+    ring.append(b"\xff!READY\n", 1.0)
+    protocol = TransparentUART(SimpleNamespace(boot_regex="READY"))
     data = ring.since(mark)
     assert protocol.boot.search(protocol.text(data))
-    assert len(protocol.pulses(data)) == 2
+    assert protocol.text(data) == b"\xff!READY\n"
     assert ring.since(ring.cursor) == []
     ring.append(b"x" * 64, 2.0)
     with pytest.raises(ValueError):
@@ -55,7 +56,7 @@ def test_board_owns_one_probe_and_captures_boot_after_write(tmp_path):
 
         async def start(self):
             self.connection = object()
-            self.ring.append(b"[BOOT_OK] STM32H743_PC13_READY\n", 0)
+            self.ring.append(b"READY\n", 0)
 
         async def close(self):
             self.connection = None
@@ -75,13 +76,14 @@ def test_board_owns_one_probe_and_captures_boot_after_write(tmp_path):
 
         def flash(self, _elf):
             assert uart.connection is not None
-            uart.ring.append(b"![BOOT_OK] STM32H743_PC13_READY\n", 1)
+            uart.ring.append(b"!READY\n", 1)
             return "fake"
 
         def read32(self, address):
             return address & 0xFF
 
     cfg = load_config(Path(__file__).resolve().parents[2] / "config.yaml")
+    cfg = cfg.model_copy(update={"boot_regex": "READY"})
     uart = FakeUart()
     probe = FakeProbe()
 
@@ -94,7 +96,7 @@ def test_board_owns_one_probe_and_captures_boot_after_write(tmp_path):
             snapshot = await board.registers()
             assert flashed["session_id"] == snapshot["session_id"]
             assert flashed["boot_cursor"] == uart.last_mark == initial
-            assert flashed["boot"].startswith("[BOOT_OK]")
+            assert flashed["boot"] == "READY"
             assert probe.open_count == 1
         finally:
             await board.close()
@@ -125,17 +127,6 @@ def test_transient_health_read_preserves_probe_session():
         assert await board.probe_healthy() is True
 
     asyncio.run(scenario())
-
-
-def test_command_ack_is_exact_and_ignores_pulses():
-    ring = ByteRing()
-    protocol = PC13Protocol()
-    _, ack = protocol.request(1)
-    ring.append(b"OK HZ=10\n", 1)
-    assert ack.search(protocol.text(ring.since(0))) is None
-    mark = ring.cursor
-    ring.append(b"O!K HZ=1\n", 2)
-    assert ack.search(protocol.text(ring.since(mark)))
 
 
 def test_tcp_mirror_does_not_echo_input():

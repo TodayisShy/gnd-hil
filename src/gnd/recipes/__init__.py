@@ -17,8 +17,7 @@ RECIPES = MappingProxyType({
     "generic-elf-uart": Recipe("generic-elf-uart", "swd+uart", ("mcu", "clock_hz", "safety")),
     "mcu-cortex-m": Recipe(
         "mcu-cortex-m", "swd+uart",
-        ("mcu", "clock_hz", "memory.flash", "registers", "profiles", "protected_pins",
-         "forbidden_writes", "timing", "tools", "safety"),
+        ("mcu", "clock_hz", "safety"),
     ),
     "linux-soc-ssh": Recipe(
         "linux-soc-ssh", "ssh+uart",

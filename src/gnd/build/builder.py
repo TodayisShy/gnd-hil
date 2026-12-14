@@ -1,5 +1,3 @@
-"""Compatibility exports and policy-dispatched build entry point."""
-from gnd.recipes.bench_build import REQUIRED_FLAGS, check_flags, configure_command, tool_env, validate_elf
 from gnd.recipes.policy import policy_for
 
 

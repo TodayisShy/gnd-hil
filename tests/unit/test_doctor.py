@@ -8,7 +8,7 @@ from cmsis_pack_manager import Cache
 
 from gnd.build.doctor import doctor
 from gnd.config import load_config
-from gnd.harbor.timing import Recorder
+from gnd.timing import Recorder
 
 
 def test_daemon_doctor_runs_tool_again_after_executable_replacement(tmp_path, monkeypatch):

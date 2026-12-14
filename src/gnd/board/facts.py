@@ -72,9 +72,9 @@ class BoardFactRecord(Model):
             if {profile.pin, profile.uart_tx, profile.uart_rx} & set(self.protected_pins or ()):
                 raise ValueError("profile overlaps protected pins")
             if tuple(sorted(set(profile.frequencies))) != profile.frequencies or any(
-                not 1 <= hz <= 20 for hz in profile.frequencies
+                hz < 1 for hz in profile.frequencies
             ):
-                raise ValueError("invalid PC13 frequency list")
+                raise ValueError("invalid frequency list")
         return self
 
 
@@ -100,7 +100,7 @@ def load_board(config: Config) -> tuple[BoardFacts, Profile | None]:
     if config.clock_hz is not None and isinstance(data, dict):
         data["clock_hz"] = config.clock_hz
     facts = BoardFacts.model_validate(data)
-    if config.recipe == "generic-elf-uart" and config.profile is None:
+    if config.profile is None:
         return facts, None
     if config.profile not in facts.profiles:
         raise ValueError(f"unknown profile: {config.profile}")

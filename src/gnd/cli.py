@@ -150,10 +150,6 @@ def run(cfg, args, journal):
     if command == "init":
         output = initialize_bench(args.profile, args.output, args.board_id)
         return {"output": str(output), "next": f"gnd --config {output / 'config.yaml'} daemon start"}
-    if command == "new-task":
-        from gnd.harbor.task import new_task
-
-        return {"task": str(new_task(cfg, args.task_id)), "journal": str(journal.path)}
     if command == "build-and-flash":
         from gnd.build.builder import build
 
@@ -173,15 +169,6 @@ def run(cfg, args, journal):
         return remote("api/v1/uart/script", board_id=args.board, **script.model_dump())
     if command == "read-regs":
         return remote("registers")
-    if command == "run-baseline":
-        from gnd.harbor.export import run_baseline
-
-        return run_baseline(cfg, args.task_id, args.mode, args.agent_source, args.agent_journal)
-    if command == "export-harbor":
-        from gnd.harbor.task import BASELINE_REWARD
-        from gnd.harbor.export import export_harbor
-
-        return export_harbor(cfg, args.task_id, {mode: getattr(args, mode) for mode in BASELINE_REWARD}, journal)
     raise ValueError(command)
 
 
@@ -235,10 +222,6 @@ def main(argv=None):
     script = subs.add_parser("run-script")
     script.add_argument("steps", type=Path)
     script.add_argument("--board", help="logical board ID")
-    from importlib.util import find_spec
-    if find_spec("gnd.harbor") is not None:
-        from gnd.harbor.cli import register
-        register(subs)
     args = parser.parse_args(argv)
     session_id = uuid4().hex
     try:
@@ -248,9 +231,8 @@ def main(argv=None):
         cfg = load_config(getattr(args, "watch_config", None) or args.config)
         journal = Recorder(args.journal or cfg.root / ".gnd" / f"cli-{session_id}.jsonl", session_id)
         phase = {
-            "doctor": "env_setup", "daemon": "env_setup", "new-task": "task_authoring",
+            "doctor": "env_setup", "daemon": "env_setup",
             "build-and-flash": "build", "send-and-measure": "verify", "read-regs": "verify",
-            "run-baseline": "verify", "export-harbor": "export",
             "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop", "watch": "agent_loop",
             "init": "env_setup", "flash-elf": "flash", "reset": "flash", "peek": "verify", "uart": "env_setup",
         }[args.command]

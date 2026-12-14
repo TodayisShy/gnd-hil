@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-Phase = Literal["env_setup", "task_authoring", "build", "flash", "verify", "agent_loop", "export"]
-PHASES = ("env_setup", "task_authoring", "build", "flash", "verify", "agent_loop", "export")
+Phase = Literal["env_setup", "build", "flash", "verify", "agent_loop"]
+PHASES = ("env_setup", "build", "flash", "verify", "agent_loop")
 
 
 class StrictModel(BaseModel):

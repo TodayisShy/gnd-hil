@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,6 @@ import serial
 from pyocd.core.helpers import ConnectHelper
 from pyocd.target.pack.pack_target import ManagedPacks
 
-from gnd.build.builder import REQUIRED_FLAGS, tool_env
 from gnd.hygiene import probe_alias
 
 
@@ -33,6 +33,13 @@ def _indexed_packs(index_path, _identity):
 
     cache = Cache(True, True, json_path=index_path.parent)
     return frozenset(cache.packs_for_devices(cache.index.values()))
+
+
+def tool_env(cfg):
+    tools = cfg.toolchain
+    dirs = [cfg.runtime.python_executable.parent / "Library/bin", tools.cmake.parent,
+            tools.ninja.parent, tools.arm_none_eabi_gcc.parent]
+    return {**os.environ, "PATH": os.pathsep.join([*map(str, dirs), os.environ.get("PATH", "")])}
 
 
 def doctor(cfg, recorder, *, uart_status=None, probe_status=None):
@@ -59,14 +66,16 @@ def doctor(cfg, recorder, *, uart_status=None, probe_status=None):
 
     def pack():
         cfg_pack = cfg.probe
+        if not cfg_pack.pack_path and cfg_pack.pack_version == "builtin":
+            from pyocd.target.builtin import BUILTIN_TARGETS
+            return require(cfg_pack.target.lower() in BUILTIN_TARGETS, cfg_pack.target)
         if cfg_pack.pack_path:
             from pyocd.target.pack.cmsis_pack import CmsisPack
 
             with cfg_pack.pack_path.open("rb") as handle:
                 devices = CmsisPack(handle).devices
                 return require(
-                    any(d.part_number.casefold() == cfg_pack.target.casefold() for d in devices)
-                    and cfg_pack.pack_path.name == f"Keil.STM32H7xx_DFP.{cfg_pack.pack_version}.pack",
+                    any(d.part_number.casefold() == cfg_pack.target.casefold() for d in devices),
                     f"{cfg_pack.pack_path.name} / {cfg_pack.target}",
                 )
         detail = f"Keil.STM32H7xx_DFP {cfg_pack.pack_version}"
@@ -99,24 +108,19 @@ def doctor(cfg, recorder, *, uart_status=None, probe_status=None):
         with serial.Serial(cfg.serial.port, cfg.serial.baudrate, timeout=cfg.serial.timeout_s):
             return f"{cfg.serial.port} opened at {cfg.serial.baudrate}"
 
-    def flags():
-        cmake = cfg.root / "templates/stm32h743-base-template/cmake/arm-none-eabi.cmake"
-        source = cmake.read_text(encoding="utf-8").split()
-        return require(set(REQUIRED_FLAGS) <= {word.strip('"') for word in source},
-                       "mandatory Cortex-M7 build flags")
-
     def pyocd_version():
         installed = version("pyocd")
         return require(installed.startswith("0.46."), installed)
 
     actions = {
-        "python": lambda: require(sys.version_info[:2] == (3, 11), sys.version.split()[0]),
-        "gcc": lambda: tool(cfg.toolchain.arm_none_eabi_gcc),
-        "cmake": lambda: tool(cfg.toolchain.cmake),
-        "ninja": lambda: tool(cfg.toolchain.ninja),
+        "python": lambda: require(sys.version_info[:2] >= (3, 11), sys.version.split()[0]),
         "pyocd": pyocd_version,
-        "pack": pack, "st_link": probe, "uart": uart, "flags": flags,
+        "pack": pack, "st_link": probe, "uart": uart,
     }
+    if cfg.toolchain:
+        actions.update(gcc=lambda: tool(cfg.toolchain.arm_none_eabi_gcc),
+                       cmake=lambda: tool(cfg.toolchain.cmake),
+                       ninja=lambda: tool(cfg.toolchain.ninja))
     start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=len(actions)) as pool:
         pending = [pool.submit(check, name, action) for name, action in actions.items()]

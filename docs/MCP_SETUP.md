@@ -8,12 +8,12 @@ token in `.gnd`.
 ## Install and start
 
 From the `gnd-hil` checkout, install the project with its MCP extra and start
-the daemon.
+the daemon with a previously initialized, reviewed bench.
 
 ```powershell
-conda activate hil_stm32
 python -m pip install -e ".[mcp]"
-gnd daemon
+$env:GND_CONFIG = "../bench/config.yaml"
+gnd daemon start
 ```
 
 Register the Python environment's interpreter as a **stdio** MCP server
@@ -47,7 +47,7 @@ credentials in directories owned by the lab account.
 
 ## Fixed UART sequences
 
-Use `gnd run-script steps.yaml` while the daemon is running. The file can be YAML or JSON. This example waits for the PC13 firmware acknowledgement before continuing.
+Use `gnd run-script steps.yaml` while the daemon is running. The file can be YAML or JSON. This example waits for an example firmware acknowledgement before continuing.
 
 ```yaml
 steps:
@@ -64,32 +64,12 @@ steps:
 
 The authenticated daemon endpoint is `POST /api/v1/uart/script`. Each result includes its step index, cursor window, match status and timing. Use single-step `interact_and_watch` when the next command depends on the UART response.
 
-## First A/B run
+## Verification
 
-On Windows, stage a new bench directory outside the checkout before starting a live comparison. Run the daemon against the staged config and use that same config for both arms. Use a normally launched Codex CLI terminal. The sandbox preflight must be able to apply deny-read ACLs to the original protected paths, including Git history and archived trial evidence. Include other local copies of protected evidence with `--private-path`.
-
-```powershell
-$bench = Join-Path ([System.IO.Path]::GetTempPath()) 'gnd-dma-ab'
-python scripts/run_ab_eval.py prepare-isolated $bench
-gnd --config "$bench/config.yaml" daemon
-# In a second terminal
-$bench = Join-Path ([System.IO.Path]::GetTempPath()) 'gnd-dma-ab'
-python scripts/run_ab_eval.py live --model gpt-6.2-sol --reasoning-effort medium --timeout 540 --config "$bench/config.yaml" --run-dir "$bench/runs/ab/trial-01"
-```
-
-Use identical task sources, physical board and acceptance thresholds for both
-groups. Use the raw CLI for one agent session and the five MCP tools for the
-other. Save each session's ATIF-v1.8 trajectory and its verifier's `result.json`
-under separate input directories with `agent/trajectory.json` next to the
-result's directory. Include observed tool responses in ATIF observations or
-record their UTF-8 sizes in `extra.response_bytes`.
-
-```powershell
-python scripts/run_ab_eval.py --baseline-raw-cli runs/ab/baseline_raw_cli --gnd-mcp runs/ab/gnd_mcp --output runs/ab/report.md
-```
-
-The report aggregates the supplied trials. It displays unavailable context-byte
-counts when the trial did not capture the response size or body.
+The built-in `verify_gate` checks a live memory range. Define the region in
+board facts, then pass a spec with `kind: memory-crc32`, `address`, `length`
+and `expected_crc32`. It neither builds nor flashes an image. For other
+acceptance criteria, install a trusted [policy](../README.md#policy-plugins).
 
 ## Linux boards
 

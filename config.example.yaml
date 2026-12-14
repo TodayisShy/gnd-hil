@@ -1,8 +1,8 @@
 # Copy to config.yaml and replace the placeholders with local bench values.
 schema_version: 1
 board: mcu-board-01
-recipe: mcu-cortex-m
-profile: pc13
+recipe: generic-elf-uart
+nrst_wired: false
 # Optionally bind the USB UART using the fingerprint reported by gnd scan.
 # binding:
 #   usb_fingerprint: "<UART_FINGERPRINT>"
@@ -16,10 +16,6 @@ runtime:
   mirror_port: 7777
   event_port: 18766
   max_operation_timeout_s: 600
-toolchain:
-  arm_none_eabi_gcc: "<PATH_TO_ARM_GCC>"
-  cmake: "<PATH_TO_CMAKE>"
-  ninja: "<PATH_TO_NINJA>"
 probe:
   backend: pyocd
   uid: "<ST_LINK_UID>"

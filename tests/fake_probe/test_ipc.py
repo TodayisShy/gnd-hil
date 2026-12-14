@@ -8,7 +8,7 @@ import pytest
 
 from gnd.config import load_config
 from gnd.daemon.server import DiscoveryEndpoint, connected_request, request, serve
-from gnd.harbor.timing import Recorder
+from gnd.timing import Recorder
 from gnd.uart.client import Mirror
 
 ROOT = Path(__file__).resolve().parents[2]

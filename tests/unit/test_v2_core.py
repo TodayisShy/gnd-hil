@@ -1,31 +1,8 @@
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import asyncio
 import json
-import subprocess
-import sys
 
 import pytest
-
-from gnd.harbor.export import summarize
-from gnd.harbor.timing import Operation
-
-
-def test_nested_phases_are_charged_only_once():
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
-
-    def event(phase, lo, hi):
-        return Operation(name=phase, phase=phase, started_at=start + timedelta(seconds=lo),
-                         finished_at=start + timedelta(seconds=hi), elapsed_sec=float(hi-lo),
-                         tool_call_id=phase, session_id="test", subprocess_id=None,
-                         process_id=1, status="ok")
-
-    report = summarize([event("verify", 0, 10), event("flash", 1, 3),
-                        event("build", 3, 5)], duration=10, gap_seconds=[])
-    assert report["verify_sec"] == 6
-    assert report["flash_sec"] == 2
-    assert report["build_sec"] == 2
-
 
 def test_hygiene_persists_full_clean_log_and_caps_utf8(tmp_path):
     from gnd.hygiene import clean_output
@@ -103,21 +80,3 @@ def test_mcp_tools_have_board_aware_schemas_and_forward():
         assert output["wait_pattern"] == "OK HZ=5"
 
     asyncio.run(scenario())
-
-
-def test_ab_script_compares_actual_context_bytes(tmp_path):
-    groups = [tmp_path / name for name in ("raw", "mcp")]
-    for folder, response_bytes in zip(groups, (200, 64), strict=True):
-        (folder / "agent").mkdir(parents=True)
-        (folder / "result.json").write_text(json.dumps({
-            "reward": 1, "timing": {"duration_sec": 1.2, "build_sec": 0.4}
-        }), encoding="utf-8")
-        (folder / "agent/trajectory.json").write_text(json.dumps({
-            "schema_version": "ATIF-v1.8",
-            "steps": [{"tool_calls": [{"function_name": "gnd.fixture"}],
-                       "extra": {"response_bytes": response_bytes}}],
-        }), encoding="utf-8")
-    script = Path(__file__).resolve().parents[2] / "scripts/run_ab_eval.py"
-    proc = subprocess.run([sys.executable, str(script), "--baseline-raw-cli", str(groups[0]),
-                           "--gnd-mcp", str(groups[1])], check=True, capture_output=True, text=True)
-    assert "| context_bytes | 200.000 | 64.000 |" in proc.stdout
