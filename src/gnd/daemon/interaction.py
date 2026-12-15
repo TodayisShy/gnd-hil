@@ -12,7 +12,7 @@ class InteractionStep(BaseModel):
     command: str | None = None
     hz: int | None = Field(default=None, ge=1, le=20)
     wait_pattern: str | None = None
-    timeout_s: float | None = Field(default=None, gt=0, le=600)
+    timeout_s: float | None = Field(default=None, gt=0, le=3600)
 
     @model_validator(mode="after")
     def validate_channel(self):
@@ -36,17 +36,20 @@ class InteractionStep(BaseModel):
         return 0.1 if self.channel == "swd_mailbox" else 1.0
 
 
-def parse_steps(data):
+def parse_steps(data, maximum=600):
     if data.get("steps") is None:
-        return [InteractionStep.model_validate(
+        steps = [InteractionStep.model_validate(
             {k: v for k, v in data.items() if k not in {"board_id", "steps", "operation_id"}}
-        )], False
+        )]
+        if steps[0].timeout > maximum:
+            raise ValueError("step exceeds configured timeout")
+        return steps, False
     if any(data.get(key) is not None for key in ("channel", "command", "hz", "wait_pattern", "timeout_s")):
         raise ValueError("use steps or a single command")
     items = data["steps"]
     if not isinstance(items, list) or not 1 <= len(items) <= 16:
         raise ValueError("steps must contain 1..16 commands")
     steps = [InteractionStep.model_validate(item) for item in items]
-    if sum(step.timeout for step in steps) > 600:
-        raise ValueError("batch timeout budget exceeds 600 seconds")
+    if sum(step.timeout for step in steps) > maximum:
+        raise ValueError(f"batch timeout budget exceeds {maximum:g} seconds")
     return steps, True

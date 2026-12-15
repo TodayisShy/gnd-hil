@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,7 +21,10 @@ class BoardSession:
         self.board, self.profile = load_board(config)
         self.id = uuid4().hex
         self.recorder = Recorder(config.root / ".gnd" / f"daemon-{self.id}.jsonl", self.id)
-        self.probe = probe or BACKENDS[config.probe.backend](config, self.recorder)
+        self.probe = probe
+        if self.probe is None and config.probe:
+            self.probe = BACKENDS[config.probe.backend](config, self.recorder)
+        self.swd_verified_at = self.swd_error = None
         self.uart = uart or UartClient(config.serial, port_resolver=lambda: resolve_serial_port(config))
         self.policy = policy_for(config)
         self.protocol = self.policy.protocol(config)
@@ -34,22 +38,31 @@ class BoardSession:
 
     async def _open(self):
         if not self.connected:
-            await finish_in_thread(self._connect_probe)
+            if self.probe is None:
+                raise ValueError("SWD probe is not configured")
+            try:
+                await finish_in_thread(self._connect_probe)
+            except Exception as exc:
+                self.swd_error = str(exc)
+                raise
 
     def _connect_probe(self):
         self.probe.open()
         self.connected = True
         self.probe_generation += 1
 
-    async def start(self):
+    async def ensure_uart(self):
+        if not self.config.serial or self.uart_released:
+            raise ValueError("UART not configured or released")
         async with self.lifecycle:
-            if not self.uart_released and self.uart.connection is None and getattr(self.uart, "reader", None) is None:
+            if self.uart.connection is None and getattr(self.uart, "reader", None) is None:
                 await self.uart.start()
-            try:
-                await self._open()
-            except Exception:
-                await self.uart.close()
-                raise
+
+    async def start(self):
+        if self.config.serial and not self.uart_released:
+            await self.ensure_uart()
+        if self.probe:
+            await self._open()
 
     async def close(self):
         try:
@@ -75,11 +88,15 @@ class BoardSession:
         await self._open()
         worker = asyncio.create_task(asyncio.to_thread(func, *args))
         try:
-            return await asyncio.shield(worker)
+            result = await asyncio.shield(worker)
+            self.swd_verified_at = datetime.now(timezone.utc).isoformat()
+            self.swd_error = None
+            return result
         except asyncio.CancelledError:
             await asyncio.gather(worker, return_exceptions=True)
             raise
-        except Exception:
+        except Exception as exc:
+            self.swd_error = str(exc)
             if disconnect_on_error:
                 self.connected = False
                 await asyncio.to_thread(self.probe.close)
@@ -92,8 +109,13 @@ class BoardSession:
             "cursor": self.uart.ring.cursor,
             "uart_connected": self.uart.connection is not None,
             "uart_port": getattr(self.uart, "active_port", None),
+            "uart_verified_at": getattr(self.uart, "last_verified_at", None),
             "uart_disconnections": self.uart.disconnections,
-            "probe_uid": probe_alias(self.config.probe.uid),
+            "probe_uid": probe_alias(self.config.probe.uid) if self.config.probe else None,
+            "swd_connected": self.connected, "swd_last_error": self.swd_error,
+            "swd_verified_at": self.swd_verified_at,
+            "swd_verified": bool(self.connected and self.swd_verified_at and not self.swd_error),
+            "uart_released": self.uart_released, "uart_last_error": getattr(self.uart, "last_error", None),
         }
 
     async def probe_healthy(self) -> bool:
@@ -106,7 +128,11 @@ class BoardSession:
                 )
             except Exception:
                 return False
-            return cpuid not in (0, 0xFFFFFFFF)
+            if cpuid in (0, 0xFFFFFFFF):
+                self.swd_verified_at = None
+                self.swd_error = "invalid SWD CPUID"
+                return False
+            return True
 
     def _boot_snapshot(self):
         was_halted = self.probe.is_halted()
@@ -129,8 +155,8 @@ class BoardSession:
                             diagnose_silent=False, verify=True, sector_erase=False):
         cursor = self.uart.ring.cursor
         generation = self.uart.disconnections
-        if self.uart.connection is None:
-            raise RuntimeError("UART must be open before flash/reset")
+        if self.uart.connection is None and (self.config.serial or self.protocol.boot):
+            raise RuntimeError("UART must be open for configured boot capture")
         if path is None:
             await self._probe_call(self.probe.reset)
             method = "reset"

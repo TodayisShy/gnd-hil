@@ -11,6 +11,8 @@ from pathlib import Path
 from serial.tools import list_ports
 
 from gnd.config import Config, SSHConfig
+from gnd.transport.target import effective_target
+import subprocess
 
 
 def _fingerprint(kind: str, *parts: object) -> str:
@@ -125,9 +127,18 @@ def _reachable(endpoint: SSHConfig) -> bool:
 
 def _ssh_bindings(boards: dict[str, Config], check_ssh: bool) -> dict:
     endpoints = {name: cfg.ssh for name, cfg in boards.items() if cfg.ssh}
-    rows = {name: {"alias": value.alias, "host": value.host, "port": value.port,
-                   "reachable": None, "status": "unchecked" if value.host else "host_unspecified"}
-            for name, value in endpoints.items()}
+    rows = {}
+    for name, cfg in list(endpoints.items()):
+        try:
+            target = effective_target(cfg)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            rows[name] = {"alias": cfg.alias, "effective_target": None,
+                          "reachable": None, "status": "resolution_error"}
+            del endpoints[name]
+            continue
+        endpoints[name] = cfg.model_copy(update={"host": target["host"], "port": target["port"]})
+        rows[name] = {"alias": cfg.alias, "host": target["host"], "port": target["port"],
+                      "effective_target": target, "reachable": None, "status": "unchecked"}
     if check_ssh and any(value.host for value in endpoints.values()):
         pool = ThreadPoolExecutor(max_workers=8)
         try:

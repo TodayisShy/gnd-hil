@@ -24,35 +24,32 @@ class NfsFileTransfer:
         if self.event_sink is not None:
             self.event_sink({"event_type": event_type, "data": data})
 
-    def push(self, source: Path, remote_path: str, *, operation_id: str = "system") -> dict:
-        source = source.resolve(strict=True)
-        target = _safe_target(self.root, remote_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        started = time.perf_counter()
-        size = source.stat().st_size
-        self._event("file_transfer", {"operation_id": operation_id, "direction": "push",
-                                       "bytes": size, "destination": remote_path})
+    def push(self, source: Path, remote_path: str, *, operation_id="system", deadline=None):
+        return self._copy(source, _safe_target(self.root, remote_path), "push", remote_path,
+                          operation_id, deadline)
+
+    def pull(self, remote_path: str, destination: Path, *, operation_id="system", deadline=None):
+        return self._copy(_safe_target(self.root, remote_path), destination, "pull", remote_path,
+                          operation_id, deadline)
+
+    def _copy(self, source, target, direction, remote, operation_id, deadline):
+        started = time.monotonic()
         temporary = target.parent / f".gnd-{uuid4().hex}"
+        info = {"operation_id": operation_id, "mode": "nfs", "direction": direction,
+                "destination": str(target) if direction == "pull" else remote}
         try:
+            size = source.stat().st_size
+            self._event("file_transfer", {**info, "bytes": size})
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, temporary)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("NFS transfer execution timeout")
             os.replace(temporary, target)
         except BaseException as exc:
             temporary.unlink(missing_ok=True)
-            self._event("transport_error", {"operation_id": operation_id, "error": str(exc)})
+            self._event("transport_error", {**info, "error": str(exc),
+                                            "elapsed_s": time.monotonic() - started})
             raise
-        result = {"mode": "nfs", "atomic": True, "bytes": size,
-                  "destination": remote_path, "elapsed_s": round(time.perf_counter() - started, 3)}
-        self._event("command_completed", {"operation_id": operation_id, **result})
-        return result
-
-    def pull(self, remote_path: str, destination: Path, *, operation_id: str = "system") -> dict:
-        source = _safe_target(self.root, remote_path)
-        destination = destination.resolve()
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        started = time.perf_counter()
-        shutil.copyfile(source, destination)
-        result = {"mode": "nfs", "bytes": destination.stat().st_size,
-                  "source": remote_path, "destination": str(destination),
-                  "elapsed_s": round(time.perf_counter() - started, 3)}
-        self._event("command_completed", {"operation_id": operation_id, **result})
+        result = {**info, "atomic": True, "bytes": size, "elapsed_s": time.monotonic() - started}
+        self._event("command_completed", result)
         return result

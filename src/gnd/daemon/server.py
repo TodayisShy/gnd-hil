@@ -12,8 +12,9 @@ from uuid import uuid4
 from gnd.recipes import MCU_RECIPES
 from gnd.build.doctor import doctor
 from gnd.daemon.agent_tools import TOOLS, AgentBench
-from gnd.daemon.ipc import HOST, authorized_bearer, token_path
+from gnd.daemon.ipc import HOST, authorized_bearer, token_path, operation_budget
 from gnd.daemon.ipc import request as request
+from gnd.daemon.locks import finish_in_thread
 from gnd.daemon.session import BoardSession
 from gnd.timing import Recorder
 from gnd.hygiene import clean_payload, redact
@@ -138,27 +139,25 @@ async def serve(cfg, *, board=None, ready=None):
     startup_error = None
     state_path = cfg.state_dir / "daemon-status.json"
 
-    def write_state(status, error=None):
-        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    refresh = None
+    previous = None
+
+    def write_file(payload):
+        temporary = state_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(state_path)
+
+    async def write_state(status, error=None):
+        nonlocal previous
         summary = bench.status_summary()
-        if "boards" in summary:
-            current = summary.get("boards", {}).get(cfg.board, {})
-            uart_status = current.get("status")
-            uart_connected = uart_status == "connected"
-            uart_port = current.get("port")
-            lease_holder = current.get("lease_holder")
-            ssh_status = current.get("ssh_status")
-            last_error = current.get("last_error")
-        else:
-            current = summary
-            uart_connected = bool(current.get("uart_connected"))
-            uart_status = ("connected" if uart_connected else
-                           "disconnected" if current.get("uart_last_error") else "released")
-            uart_port = current.get("uart_port")
-            lease_holder = current.get("lease_holder")
-            ssh_status = current.get("ssh_status")
-            last_error = current.get("uart_last_error") or current.get("last_error")
-        state_path.write_text(json.dumps({
+        current = summary["boards"][cfg.board]
+        uart_status = current["status"]
+        uart_connected = uart_status == "connected"
+        uart_port = current["port"]
+        lease_holder = current["lease_holder"]
+        ssh_status = current["ssh_status"]
+        last_error = current["last_error"]
+        payload = {
             "status": status, "pid": os.getpid(), "config_path": str(cfg.config_path),
             "board_id": cfg.board, "recipe": cfg.recipe,
             "http_port": cfg.runtime.http_port, "mirror_port": cfg.runtime.mirror_port,
@@ -167,7 +166,19 @@ async def serve(cfg, *, board=None, ready=None):
             "uart_port": uart_port, "lease_holder": lease_holder,
             "ssh_status": ssh_status, "last_error": last_error,
             "summary": summary, "error": error,
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        }
+        if payload != previous:
+            await finish_in_thread(write_file, payload)
+            previous = payload
+
+    async def refresh_state():
+        while True:
+            await asyncio.sleep(0.1)
+            try:
+                await write_state("running", startup_error)
+            except OSError:
+                # A busy file on Windows must not interrupt hardware operations.
+                continue
 
     async def reply(reader, writer):
         task = asyncio.current_task()
@@ -200,45 +211,73 @@ async def serve(cfg, *, board=None, ready=None):
                      "inspect_bench": "env_setup", "build_and_deploy": "build",
                      "recover": "flash", "interact_and_watch": "agent_loop",
                      "api/v1/uart/script": "agent_loop"}.get(route, "verify")
-            with board.recorder.span(f"daemon.{route}", phase) as span:
+            with board.recorder.span(f"daemon.{route}", phase, persist=route != "status") as span:
                 if route == "stop":
                     value = await dispatch(board, route, data)
                 elif route == "status":
-                    operation_id = uuid4().hex
-                    bench.events.emit(operation_id=operation_id, channel="agent", direction="in",
-                                      event_type="agent_request", data={"route": route})
                     value = bench.status_summary(data.get("board_id"))
                 elif route == "scan":
                     value = await bench.discover(probe=data.get("probe", False), check_ssh=data.get("check_ssh", False))
                 elif route in {"release_uart", "acquire_uart"}:
                     board_id = cfg.for_board(data.get("board_id")).board
-                    deadline = asyncio.get_running_loop().time() + 10
+                    if not cfg.for_board(board_id).serial:
+                        raise ValueError("UART not configured")
+                    deadline = asyncio.get_running_loop().time() + min(10, cfg.runtime.max_operation_timeout_s)
                     holder = f"{route}:{uuid4().hex}"
 
                     async def change_uart_lease():
                         async with bench.request_lease(board_id, deadline, holder=holder):
+                            bench.events.emit(board_id=board_id, operation_id=holder, channel="agent",
+                                              direction="in", event_type="agent_request", data={"route": route})
                             async with bench.device(board_id) as device:
-                                return await getattr(device, route)()
+                                bench.active_channels[board_id] = {"uart"}
+                                if route == "acquire_uart":
+                                    bench.claim_uart(board_id)
+                                try:
+                                    value = await getattr(device, route)()
+                                except Exception as exc:
+                                    if route == "acquire_uart":
+                                        bench.drop_uart_claim(board_id)
+                                    bench.uart_errors[board_id] = str(exc)
+                                    raise
+                                if route == "release_uart":
+                                    bench.drop_uart_claim(board_id)
+                                    bench.released.add(board_id)
+                                else:
+                                    bench.released.discard(board_id)
+                                bench.uart_errors.pop(board_id, None)
+                                return value
 
                     value = await connected_request(reader, change_uart_lease())
                 else:
-                    board_id = cfg.for_board(data.get("board_id") if route in TOOLS | PRIMITIVES else None).board
-                    budget = selected.runtime.max_operation_timeout_s
+                    board_id = cfg.for_board(data.get("board_id") if route in TOOLS | PRIMITIVES | {"push", "pull"} else None).board
+                    budget = operation_budget(cfg, route, data)
                     if route == "api/v1/uart/script":
                         script = load_script({"steps": data.get("steps")})
                         data = {"board_id": board_id, "script": script}
                         budget = min(selected.runtime.max_operation_timeout_s, script.budget + 5)
-                    elif route in {"interact_and_watch", "swd_mailbox_write"}:
-                        budget = selected.runtime.max_operation_timeout_s
                     deadline = asyncio.get_running_loop().time() + budget
                     holder = f"{route}:{uuid4().hex}"
                     async def execute():
                         async with bench.request_lease(board_id, deadline, holder=holder):
                             data["operation_id"] = holder
+                            if route in {"push", "pull"}:
+                                target = cfg.for_board(board_id)
+                                if target.recipe != "linux-soc-ssh" or not target.ssh:
+                                    raise ValueError("file transfer requires Linux SSH or NFS configuration")
+                                channels = {"ssh"} if target.ssh.transfer_mode == "scp" else {"nfs"}
+                                async with bench.device(board_id, channels) as device:
+                                    transfer = device.push_file if route == "push" else device.pull_file
+                                    return await transfer(local_path=Path(data["local_path"]),
+                                                          remote_path=data["remote_path"],
+                                                          timeout=budget, operation_id=holder)
                             if route in PRIMITIVES:
                                 if cfg.for_board(board_id).recipe not in MCU_RECIPES:
                                     raise ValueError("MCU recipe required")
-                                async with bench.device(board_id) as device:
+                                channels = {"swd"}
+                                if route == "flash" and cfg.for_board(board_id).serial:
+                                    channels.add("uart")
+                                async with bench.device(board_id, channels) as device:
                                     return await primitive(bench.events, device, route, data)
                             if route in TOOLS:
                                 dispatch_started = time.perf_counter()
@@ -246,10 +285,14 @@ async def serve(cfg, *, board=None, ready=None):
                                 if isinstance(value, dict):
                                     value.setdefault("timing_ms", {})["dispatch"] = round(
                                         (time.perf_counter() - dispatch_started) * 1000, 3)
-                                bench.events.emit(operation_id=holder, channel="system", direction="meta",
-                                                  event_type="command_completed", data={"route": route, "ok": True})
+                                ok = (value.get("ok", True) and value.get("passed", True)
+                                      and value.get("returncode", 0) == 0)
+                                bench.events.emit(board_id=board_id, operation_id=holder, channel="system",
+                                                  direction="meta", event_type="command_completed",
+                                                  data={"route": route, "ok": ok,
+                                                        "elapsed_s": time.perf_counter() - dispatch_started})
                                 return value
-                            if startup_error and route in {"flash", "verify", "reset", "measure", "registers"}:
+                            if startup_error and route in {"verify", "measure"}:
                                 await board.start()
                             return await dispatch(board, route, data)
 
@@ -263,7 +306,8 @@ async def serve(cfg, *, board=None, ready=None):
             status = "200 OK"
             payload = {"data": value, "operation": span.operation.model_dump(mode="json")}
         except Exception as exc:
-            message = redact(f"{type(exc).__name__}: {exc or 'operation timed out'}", bench.claimed_probes)
+            detail = f"channel wait/execution timeout ({route})" if isinstance(exc, TimeoutError) else str(exc)
+            message = redact(f"{type(exc).__name__}: {detail}", bench.claimed_probes)
             payload = {"error": message[:4096]}
         try:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -330,8 +374,12 @@ async def serve(cfg, *, board=None, ready=None):
             async with events_http:
                 with board.recorder.span("daemon.start", "env_setup"):
                     try:
-                        await board.start()
-                    except (OSError, RuntimeError) as exc:
+                        if isinstance(board, BoardSession):
+                            if selected.serial:
+                                await board.ensure_uart()
+                        else:
+                            await board.start()
+                    except (OSError, RuntimeError, ValueError) as exc:
                         startup_error = str(exc)
                     uart_mirror = getattr(board.uart, "mirror", Mirror())
                     mirror = await asyncio.start_server(uart_mirror.handle, HOST, cfg.runtime.mirror_port)
@@ -339,14 +387,18 @@ async def serve(cfg, *, board=None, ready=None):
                     await http.start_serving()
                     await events_http.start_serving()
                 async with mirror:
+                    await write_state("running", startup_error)
+                    refresh = asyncio.create_task(refresh_state())
                     if ready is not None:
                         details = board.status()
                         if startup_error:
                             details["startup_error"] = redact(startup_error, bench.claimed_probes)
                         ready(details)
-                    write_state("running", startup_error)
                     await stopped.wait()
     finally:
+        if refresh:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
         if http is not None and events_http is None:
             http.close()
             await http.wait_closed()
@@ -364,4 +416,5 @@ async def serve(cfg, *, board=None, ready=None):
                 await board.close()
             finally:
                 await bench.events.close()
-                write_state("stopped", startup_error)
+                bench.released.update(name for name in cfg.board_ids if cfg.for_board(name).serial)
+                await write_state("stopped", startup_error)

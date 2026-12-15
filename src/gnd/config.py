@@ -51,6 +51,7 @@ class RuntimeConfig(Model):
     http_port: int = Field(ge=1, le=65535)
     mirror_port: int = Field(ge=1, le=65535)
     event_port: int = Field(default=18766, ge=1, le=65535)
+    ipc_margin_s: float = Field(default=10, gt=0, le=120)
     max_operation_timeout_s: float = Field(default=600, gt=0, le=3600)
 
 
@@ -73,9 +74,10 @@ class ProbeConfig(Model):
 
 
 class SSHConfig(Model):
-    alias: str = Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$")
+    alias: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$")
     host: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_:][a-zA-Z0-9_.:%-]*$")
-    port: int = Field(default=22, ge=1, le=65535)
+    user: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
+    port: int | None = Field(default=None, ge=1, le=65535)
     known_hosts: Path | None = None
     cross_compiler: Path | None = None
     remote_root: str = "/tmp/gnd-hil"
@@ -84,10 +86,18 @@ class SSHConfig(Model):
     transfer_mode: Literal["scp", "nfs"] = "scp"
     nfs_root: Path | None = None
 
+    @model_validator(mode="after")
+    def validate_target(self):
+        if not self.host and not self.alias:
+            raise ValueError("SSH requires host or alias")
+        if self.transfer_mode == "nfs" and not self.nfs_root:
+            raise ValueError("NFS requires nfs_root")
+        return self
+
     @field_validator("alias")
     @classmethod
     def validate_ssh_alias(cls, value: str) -> str:
-        if value.isdecimal():
+        if value and value.isdecimal():
             raise ValueError("expected an SSH config alias")
         return value
 

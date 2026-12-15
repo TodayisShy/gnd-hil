@@ -125,7 +125,7 @@ def _fact_value(data: dict, field: str):
     return value
 
 
-def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: str) -> list[str]:
+def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: str, channels) -> list[str]:
     board = {} if discovery is None else discovery.get("boards", {}).get(cfg.board, {})
     tools = None if discovery is None else board.get("tools", discovery.get("tools", {}))
     missing = []
@@ -136,35 +136,30 @@ def _runtime_missing(cfg: Config, recipe: Recipe, discovery: dict | None, mode: 
 
     if mode not in {"readonly", "runtime", "build"}:
         raise ValueError("fact gate mode must be readonly, runtime or build")
-    if recipe.id != "jtag-generic":
-        if not cfg.serial or board.get("serial_status") in {"missing", "ambiguous"}:
-            missing.append("runtime.serial")
-    if mode == "readonly" and recipe.id.startswith("linux-soc"):
+    if recipe.id == "jtag-generic":
+        if not (cfg.binding.probe_uid or cfg.probe) or board.get("probe_status") in {"missing", "ambiguous"}:
+            missing.append("runtime.probe")
+        else:
+            missing.append("runtime.jtag_unsupported")
+        if not any(available(tool) for tool in ("openocd", "probe_rs")):
+            missing.append("tools.jtag")
         return missing
-    if recipe.transport == "swd+uart":
+    if "uart" in channels and (not cfg.serial or board.get("serial_status") in {"missing", "ambiguous"}):
+        missing.append("runtime.serial")
+    if "swd" in channels:
         if not cfg.probe or board.get("probe_status") in {"missing", "ambiguous"}:
             missing.append("runtime.probe")
         if cfg.probe:
             tool = "pyocd" if cfg.probe.backend == "pyocd" else "stm32_programmer"
             if not available(tool):
                 missing.append(f"tools.{tool}")
-    elif recipe.id == "linux-soc-ssh":
-        ssh_unreachable = ((board.get("ssh") or {}).get("status") in {"unreachable", "timeout"}
-                           or (mode == "runtime" and cfg.serial is not None))
-        if not cfg.ssh and not (mode == "runtime" and cfg.serial):
+    if "ssh" in channels:
+        if not cfg.ssh:
             missing.append("runtime.ssh")
-        if mode == "build" or not ssh_unreachable:
-            if not available("ssh"):
-                missing.append("tools.ssh")
+        if not available("ssh"):
+            missing.append("tools.ssh")
         if mode == "build" and (not cfg.ssh or not cfg.ssh.cross_compiler or not cfg.ssh.cross_compiler.is_file()):
             missing.append("runtime.ssh.cross_compiler")
-    elif recipe.id == "linux-soc-uart":
-        pass
-    else:
-        if not (cfg.binding.probe_uid or cfg.probe) or board.get("probe_status") in {"missing", "ambiguous"}:
-            missing.append("runtime.probe")
-        if not any(available(tool) for tool in ("openocd", "probe_rs")):
-            missing.append("tools.jtag")
     return missing
 
 
@@ -177,9 +172,18 @@ def _question(field: str) -> dict:
 
 
 def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | None = None,
-              mode: str = "runtime") -> dict:
+              mode: str = "runtime", channels=None) -> dict:
     cfg = config.for_board()
     selected = get_recipe(recipe or cfg.recipe)
+    if channels is None:
+        if selected.transport == "swd+uart":
+            channels = {"swd"} if cfg.probe or not cfg.serial else {"uart"}
+        elif selected.id == "linux-soc-ssh":
+            board = (discovery or {}).get("boards", {}).get(cfg.board, {})
+            uart_missing = board.get("serial_status") in {"missing", "ambiguous"}
+            channels = {"ssh"} if mode == "build" or not cfg.serial or (cfg.ssh and uart_missing) else {"uart"}
+        else:
+            channels = {"uart"}
     path = facts_path(cfg)
     errors = []
     try:
@@ -198,12 +202,16 @@ def fact_gate(config: Config, recipe: str | None = None, *, discovery: dict | No
         data["clock_hz"] = cfg.clock_hz
     missing = [field for field in selected.required_facts
                if _fact_value(data, field) is None or _fact_value(data, field) == {}]
+    if "uart" not in channels:
+        missing = [key for key in missing if key != "serial_console"]
+    if "ssh" not in channels:
+        missing = [key for key in missing if key != "deploy"]
     if mode == "readonly" and selected.id.startswith("linux-soc"):
         missing = []
     if selected.id == "jtag-generic" and facts.probe_interface not in {None, "jtag"}:
         missing.append("probe_interface")
     missing = list(dict.fromkeys([*missing, *(error["field"] for error in errors),
-                                  *_runtime_missing(cfg, selected, discovery, mode)]))
+                                  *_runtime_missing(cfg, selected, discovery, mode, channels)]))
     safety = facts.safety.model_dump(mode="json") if facts.safety else {}
     safety.update(protected_pins=list(facts.protected_pins or ()), forbidden_writes=list(facts.forbidden_writes or ()))
     return {"ok": not missing, "status": "READY" if not missing else "NEEDS_DEVELOPER_INPUT",

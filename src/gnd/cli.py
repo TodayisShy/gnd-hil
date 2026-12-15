@@ -24,6 +24,10 @@ def run(cfg, args, journal):
         journal.append(response["operation"])
         return response["data"]
 
+    if command in {"push", "pull"}:
+        return remote(command, board_id=args.board, local_path=str(args.local_path.expanduser().absolute()),
+                      remote_path=args.remote_path,
+                      timeout_s=args.timeout_s if args.timeout_s is not None else cfg.runtime.max_operation_timeout_s)
     if command == "flash-elf":
         return remote("flash", board_id=args.board, elf=str(args.elf.expanduser().resolve()),
                       verify=args.verify, sector_erase=args.sector_erase)
@@ -92,10 +96,15 @@ def run(cfg, args, journal):
         if action == "status":
             try:
                 return remote("status")
-            except (FileNotFoundError, URLError):
+            except (FileNotFoundError, URLError, TimeoutError) as exc:
                 state = cfg.state_dir / "daemon-status.json"
-                return json.loads(state.read_text(encoding="utf-8")) if state.is_file() else {
-                    "status": "stopped", "config_path": str(cfg.config_path)}
+                if not state.is_file():
+                    return {"status": "stopped", "config_path": str(cfg.config_path)}
+                cached = json.loads(state.read_text(encoding="utf-8"))
+                cached["cached"] = True
+                if cached.get("status") != "stopped":
+                    cached.update(status="unreachable", error=str(exc))
+                return cached
         if action == "logs":
             logs = sorted(cfg.state_dir.glob("daemon-*.jsonl"), key=lambda path: path.stat().st_mtime)
             path = logs[-1] if logs else None
@@ -126,6 +135,13 @@ def run(cfg, args, journal):
         channel = args.channel
         if channel != "all" and channel not in CHANNELS - {"system"}:
             raise ValueError("watch channel must be all, ssh, uart or agent")
+        try:
+            header = request(cfg, "status", board_id=args.board)["data"]
+        except (OSError, RuntimeError):
+            # Authentication retries and reconnects belong to the event stream.
+            pass
+        else:
+            print(json.dumps(header, ensure_ascii=True), file=sys.stderr, flush=True)
         cursor = args.since
         auth_retries = 0
         while True:
@@ -148,7 +164,7 @@ def run(cfg, args, journal):
                 time.sleep(0.1)
         return {"sequence": cursor}
     if command == "init":
-        output = initialize_bench(args.profile, args.output, args.board_id)
+        output = initialize_bench(args.profile, args.output, args.board_id, force=args.force)
         return {"output": str(output), "next": f"gnd --config {output / 'config.yaml'} daemon start"}
     if command == "build-and-flash":
         from gnd.build.builder import build
@@ -207,10 +223,19 @@ def main(argv=None):
     peek.add_argument("--format", choices=("hex", "u32", "raw"), default="hex")
     uart = subs.add_parser("uart")
     uart.add_argument("action", choices=("release", "acquire"))
-    for action in (flash, reset, peek, uart):
+    push = subs.add_parser("push")
+    push.add_argument("local_path", type=Path)
+    push.add_argument("remote_path")
+    pull = subs.add_parser("pull")
+    pull.add_argument("remote_path")
+    pull.add_argument("local_path", type=Path)
+    for transfer in (push, pull):
+        transfer.add_argument("--timeout-s", type=float)
+    for action in (flash, reset, peek, uart, push, pull):
         action.add_argument("--board")
         action.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     init = subs.add_parser("init")
+    init.add_argument("--force", action="store_true")
     init.add_argument("--profile", choices=sorted(PROFILES), required=True)
     init.add_argument("--output", type=Path, required=True)
     init.add_argument("--board-id", default="linux-board-01")
@@ -234,6 +259,7 @@ def main(argv=None):
             "doctor": "env_setup", "daemon": "env_setup",
             "build-and-flash": "build", "send-and-measure": "verify", "read-regs": "verify",
             "scan": "env_setup", "facts": "env_setup", "run-script": "agent_loop", "watch": "agent_loop",
+            "push": "agent_loop", "pull": "agent_loop",
             "init": "env_setup", "flash-elf": "flash", "reset": "flash", "peek": "verify", "uart": "env_setup",
         }[args.command]
         if args.journal and args.command in {"build-and-flash", "send-and-measure", "read-regs"}:

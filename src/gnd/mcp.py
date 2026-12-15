@@ -37,10 +37,12 @@ def create_server(cfg, dispatch=async_request):
         board = result["board_id"]
         gate = result["gate"]
         transport = result.get("topology", {}).get("boards", {}).get(board, {})
+        snapshot = result.get("snapshot") or {}
         return {"board_id": board, "status": gate["status"], "recipe": gate["recipe"],
                 "missing_facts": gate["missing_facts"], "developer_questions": gate["developer_questions"],
-                "uart": transport.get("serial_port"), "swd_verified": transport.get("swd_verified"),
-                "safety_redlines": gate["safety_redlines"]}
+                "uart": snapshot.get("port") or transport.get("serial_port"),
+                "swd_verified": snapshot.get("swd_verified", transport.get("swd_verified")),
+                "safety_redlines": gate["safety_redlines"], "snapshot": result.get("snapshot")}
 
     @server.tool()
     async def build_and_deploy(board_id: str, source_dir: str, details: bool = False) -> dict:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections import deque
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -69,7 +69,12 @@ class EventSubscription:
         try:
             self.queue.put_nowait(event)
         except asyncio.QueueFull:
-            self.bus._dropped_bytes += len(event.model_dump_json().encode("utf-8"))
+            self.bus._drop(event)
+
+
+def _empty_metrics():
+    return dict(sequence=0, dropped_bytes=0, last_event_at=None, last_activity={},
+                last_command_duration_s=None, last_error=None, disconnects=0, reconnects=0)
 
 
 class EventBus:
@@ -89,14 +94,8 @@ class EventBus:
         self.observer_queue_size = observer_queue_size
         self._observers: set[EventSubscription] = set()
         self._sequence = 0
-        self._dropped_bytes = 0
-        self._last_event_at: datetime | None = None
-        self._activity_at: dict[str, datetime] = {}
-        self._last_command_duration_s: float | None = None
-        self._last_error: str | None = None
-        self._disconnects = 0
-        self._reconnects = 0
-        self._lock = threading.Lock()
+        self._stats = defaultdict(_empty_metrics)
+        self._lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._persistence_queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=4096)
         self._writer_failed = False
@@ -115,7 +114,10 @@ class EventBus:
             try:
                 await asyncio.to_thread(self._append_event, event)
             except OSError as exc:
-                self._last_error = f"event persistence: {exc}"
+                with self._lock:
+                    for key in (None, event.board_id):
+                        self._stats[key]["last_error"] = f"event persistence: {exc}"
+                self._drop(event)
                 self._writer_failed = True
             finally:
                 self._persistence_queue.task_done()
@@ -150,36 +152,46 @@ class EventBus:
                 event_type=event_type, data=data,
             )
             self.replay.append(event)
-            self._last_event_at = event.timestamp
-            self._activity_at[channel] = event.timestamp
-        if event_type == "transport_error":
-            self._last_error = str(data.get("error")) if isinstance(data, dict) else str(data)
-            self._disconnects += 1
-        elif event_type == "transport_reconnected":
-            self._reconnects += 1
-        if event_type == "command_completed":
-            duration = data.get("elapsed_s") if isinstance(data, dict) else None
-            if isinstance(duration, (int, float)):
-                self._last_command_duration_s = float(duration)
-        observers = tuple(self._observers)
-        if self._loop is None:
-            self._queue_event(event)
-            for observer in observers:
-                observer._publish(event)
-        else:
-            self._loop.call_soon_threadsafe(self._queue_event, event)
-            for observer in observers:
-                self._loop.call_soon_threadsafe(observer._publish, event)
+            payload = data if isinstance(data, dict) else {}
+            for key in (None, event.board_id):
+                stats = self._stats[key]
+                stats["sequence"] = event.sequence
+                stats["last_event_at"] = event.timestamp.isoformat()
+                stats["last_activity"][channel] = stats["last_event_at"]
+                if event_type == "transport_error":
+                    stats["last_error"] = str(payload.get("error", data))
+                    if payload.get("disconnected", True):
+                        stats["disconnects"] += 1
+                elif event_type == "transport_reconnected":
+                    stats["reconnects"] += 1
+                elif event_type == "command_completed" and isinstance(payload.get("elapsed_s"), (int, float)):
+                    stats["last_command_duration_s"] = payload["elapsed_s"]
+            observers = tuple(self._observers)
+            if self._loop is None:
+                self._deliver(event, observers)
+            else:
+                self._loop.call_soon_threadsafe(self._deliver, event, observers)
         return event
+
+    def _deliver(self, event, observers):
+        self._queue_event(event)
+        for observer in observers:
+            observer._publish(event)
+
+    def _drop(self, event):
+        size = len(event.model_dump_json().encode())
+        with self._lock:
+            for key in (None, event.board_id):
+                self._stats[key]["dropped_bytes"] += size
 
     def _queue_event(self, event: Event) -> None:
         if self._writer_failed:
-            self._dropped_bytes += len(event.model_dump_json().encode("utf-8"))
+            self._drop(event)
             return
         try:
             self._persistence_queue.put_nowait(event)
         except asyncio.QueueFull:
-            self._dropped_bytes += len(event.model_dump_json().encode("utf-8"))
+            self._drop(event)
 
     def subscribe(self, *, since: int = 0, channels: set[str] | None = None,
                   board_id: str | None = None) -> EventSubscription:
@@ -196,6 +208,7 @@ class EventBus:
         return subscription
 
     async def flush(self) -> None:
+        await asyncio.sleep(0)
         if not self._writer_failed:
             await self._persistence_queue.join()
 
@@ -209,15 +222,8 @@ class EventBus:
         for observer in tuple(self._observers):
             observer.close()
 
-    def metrics(self) -> dict[str, Any]:
-        return {
-            "sequence": self._sequence,
-            "dropped_bytes": self._dropped_bytes,
-            "observers": len(self._observers),
-            "last_event_at": self._last_event_at.isoformat() if self._last_event_at else None,
-            "last_activity": {channel: timestamp.isoformat() for channel, timestamp in self._activity_at.items()},
-            "last_command_duration_s": self._last_command_duration_s,
-            "last_error": self._last_error,
-            "disconnects": self._disconnects,
-            "reconnects": self._reconnects,
-        }
+    def metrics(self, board_id=None) -> dict[str, Any]:
+        with self._lock:
+            stats = self._stats.get(board_id) or _empty_metrics()
+            observers = sum(board_id is None or sub.board_id in (None, board_id) for sub in self._observers)
+            return {**stats, "last_activity": stats["last_activity"].copy(), "observers": observers}

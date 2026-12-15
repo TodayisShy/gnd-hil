@@ -67,7 +67,7 @@ def clean_payload(payload, log_dir: Path, uids=()) -> dict:
     excerpt = clean_output(serialized, log_dir)
     if isinstance(data, dict):
         for key in ("ok", "passed", "elapsed_ms", "evidence_path", "evidence_sha256", "elf_sha256", "boot_state",
-                    "status", "start_cursor", "cursor", "matched", "board_id"):
+                    "status", "start_cursor", "cursor", "matched", "board_id", "snapshot"):
             if key in data:
                 excerpt[key] = data[key]
         if isinstance(data.get("steps"), list):
@@ -78,7 +78,7 @@ def clean_payload(payload, log_dir: Path, uids=()) -> dict:
         if "gate" in data:
             gate = data["gate"]
             excerpt["gate"] = {key: gate[key] for key in
-                               ("status", "missing_facts", "developer_questions") if key in gate}
+                               ("status", "recipe", "missing_facts", "developer_questions", "safety_redlines") if key in gate}
     text = excerpt["text"]
     # JSON escaping and metadata must fit inside the same budget.
     while len(json.dumps(excerpt, ensure_ascii=False).encode()) > MAX_TEXT_BYTES:

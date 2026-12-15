@@ -1,12 +1,13 @@
 import asyncio
 import hmac
 import json
+import math
 import os
 import socket
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from gnd.timing import Operation
@@ -109,17 +110,43 @@ async def _ensure_daemon(cfg):
                 await asyncio.to_thread(_release_startup_lock, cfg)
 
 
+def operation_budget(cfg, route, data):
+    maximum = cfg.runtime.max_operation_timeout_s
+    if route in {"status", "stop"}:
+        return min(5, maximum)
+    duration = data.get("timeout_s")
+    if route == "interact_and_watch" and data.get("steps"):
+        duration = sum(step.get("timeout_s") or 1 for step in data["steps"])
+    if duration is None:
+        return maximum
+    if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("operation timeout must be finite and positive")
+    if duration > maximum:
+        raise ValueError(f"operation timeout exceeds configured maximum of {maximum:g}s")
+    # Allow an interaction to report a normal wait-pattern timeout before cancellation.
+    return min(maximum, duration + 2) if route == "interact_and_watch" else duration
+
+
+def ipc_timeout(cfg, route, data):
+    return operation_budget(cfg, route, data) + cfg.runtime.ipc_margin_s
+
+
 def request(cfg, route: str, **data):
     token = token_path(cfg).read_text(encoding="ascii").strip()
     call = Request(f"http://{HOST}:{cfg.runtime.http_port}/{route}",
                    data=json.dumps(data).encode(), method="POST",
                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    timeout = ipc_timeout(cfg, route, data)
     try:
-        with LOCAL_HTTP.open(call, timeout=120) as response:
+        with LOCAL_HTTP.open(call, timeout=timeout) as response:
             result = json.load(response)
     except HTTPError as exc:
         with exc:
             raise RuntimeError(json.load(exc)["error"]) from exc
+    except (TimeoutError, URLError) as exc:
+        if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
+            raise
+        raise TimeoutError(f"IPC response timeout after {timeout:g}s for {route}") from exc
     Operation.model_validate(result["operation"])
     return result
 
@@ -127,16 +154,22 @@ def request(cfg, route: str, **data):
 async def async_request(cfg, route: str, **data):
     import httpx
 
+    timeout = ipc_timeout(cfg, route, data)
     await _ensure_daemon(cfg)
     token = await asyncio.to_thread(token_path(cfg).read_text, encoding="ascii")
-    async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
-        response = await client.post(f"http://{HOST}:{cfg.runtime.http_port}/{route}", json=data,
-                                     headers={"Authorization": f"Bearer {token.strip()}"})
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+            response = await client.post(f"http://{HOST}:{cfg.runtime.http_port}/{route}", json=data,
+                                         headers={"Authorization": f"Bearer {token.strip()}"})
+    except httpx.TimeoutException as exc:
+        raise TimeoutError(f"IPC response timeout after {timeout:g}s for {route}") from exc
     result = response.json()
     if response.is_error:
         raise RuntimeError(result["error"])
     Operation.model_validate(result["operation"])
     return result
+
+
 def authorized_bearer(value: str, token: str) -> bool:
     scheme, separator, presented = value.strip().partition(" ")
     return bool(separator and scheme.casefold() == "bearer"

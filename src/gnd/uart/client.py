@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -75,6 +76,7 @@ class UartClient:
         self.factory = factory
         self.port_resolver = port_resolver
         self.active_port: str | None = None
+        self.last_verified_at = None
         self.ring = ByteRing()
         self.mirror = Mirror()
         self.connection = None
@@ -158,13 +160,16 @@ class UartClient:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gnd-uart")
         try:
             await self._io(self._connect)
-        except BaseException:
+            self.last_error = None
+        except BaseException as exc:
+            self.last_error = str(exc)
             await self.close()
             raise
         self.reader = asyncio.create_task(self._receive())
 
     def _connect(self):
         self.connection = self._open()
+        self.last_verified_at = None
 
     async def close(self):
         if self._event_flush_task is not None:
@@ -224,6 +229,7 @@ class UartClient:
                 self.line_changed.set()
                 continue
             if data:
+                self.last_verified_at = datetime.now(timezone.utc).isoformat()
                 self._publish_rx_events(data)
                 self.ring.append(data, stamp)
                 self.mirror.publish(data)

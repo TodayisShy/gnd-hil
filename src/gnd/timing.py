@@ -55,7 +55,7 @@ class Recorder:
         self.lock = Lock()
 
     @contextmanager
-    def span(self, name: str, phase: Phase):
+    def span(self, name: str, phase: Phase, *, persist=True):
         started_at = datetime.now(timezone.utc)
         start = time.perf_counter()
         handle = Running()
@@ -72,7 +72,8 @@ class Recorder:
                 subprocess_id=handle.subprocess_id, process_id=os.getpid(), status=status,
                 response_bytes=handle.response_bytes,
             )
-            self.append(handle.operation)
+            if persist:
+                self.append(handle.operation)
 
     def append(self, operation: Operation | dict):
         row = Operation.model_validate(operation)

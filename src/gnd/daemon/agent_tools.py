@@ -10,6 +10,7 @@ from gnd.recipes import MCU_RECIPES
 from gnd.build.doctor import doctor
 from gnd.daemon.locks import finish_in_thread
 from gnd.daemon.session import BoardSession
+from gnd.daemon.status import snapshot
 from gnd.daemon.locks import HardwareLease
 from gnd.daemon.interaction import parse_steps
 from gnd.daemon.events import EventBus
@@ -52,6 +53,10 @@ class UartOnlySession:
             except (OSError, RuntimeError):
                 pass
 
+    async def ensure_uart(self):
+        if self.uart.connection is None and self.uart.reader is None:
+            await self.start()
+
     async def close(self):
         await self.uart.close()
 
@@ -60,18 +65,19 @@ class UartOnlySession:
         return self.status()
 
     async def acquire_uart(self):
-        await self.uart.start()
+        await self.ensure_uart()
         return self.status()
 
     def status(self):
         return {"session_id": self.id, "board_id": self.config.board,
                 "uart_connected": self.uart.connection is not None,
                 "uart_port": self.uart.active_port, "uart_disconnections": self.uart.disconnections,
-                "uart_last_error": self.uart.last_error}
+                "uart_last_error": self.uart.last_error,
+                "uart_verified_at": getattr(self.uart, "last_verified_at", None)}
 
 
 def hardware_config(cfg):
-    if cfg.serial is None:
+    if cfg.serial is None or cfg.recipe == "linux-soc-ssh":
         return cfg
     port = resolve_serial_port(cfg)
     if port is None:
@@ -82,6 +88,10 @@ def hardware_config(cfg):
 class AgentBench:
     def __init__(self, board):
         self.primary = board
+        self.discovered = {}
+        self.active_channels = {}
+        self.released = set()
+        self.uart_errors = {}
         self.cfg = board.config
         self.events = EventBus(self.cfg.root, self.cfg.board, getattr(board, "id", uuid4().hex))
         if hasattr(board, "uart"):
@@ -118,90 +128,120 @@ class AgentBench:
                     self.lease_holders.pop(board_id, None)
 
     def status_summary(self, board_id=None):
-        if self.primary_mcu and (board_id is None or board_id == self.cfg.board):
-            result = self.primary.status()
-            result["lease_holder"] = self.lease_holders.get(self.cfg.board)
-            result["events"] = self.events.metrics()
-            return result
-        boards = self.pool.snapshot()
-        for name, details in boards.items():
-            details["lease_holder"] = self.lease_holders.get(name)
-            details["events"] = self.events.metrics()
-        if board_id is not None:
-            try:
-                return boards[board_id]
-            except KeyError as exc:
-                raise ValueError(f"unknown board: {board_id!r}") from exc
-        return {"boards": boards}
+        return snapshot(self, board_id)
 
     def _make_transport(self, board_id):
-        cfg = hardware_config(self.cfg.for_board(board_id))
-        if cfg.serial is None:
-            raise ValueError(f"{board_id} requires a configured UART")
-        if self.claimed_ports.get(cfg.serial.port.casefold(), board_id) != board_id:
-            raise ValueError("configured UART is already bound to another board")
-        if cfg.probe and self.claimed_probes.get(cfg.probe.uid.casefold(), board_id) != board_id:
+        cfg = self.cfg.for_board(board_id)
+        if (cfg.recipe in MCU_RECIPES and cfg.probe
+                and self.claimed_probes.get(cfg.probe.uid.casefold(), board_id) != board_id):
             raise ValueError("configured probe is already bound to another board")
         event_sink = lambda operation_id, event_type, direction, data: self.events.emit(
             operation_id=operation_id, channel="uart", direction=direction,
                 event_type=event_type, data=data, board_id=cfg.board)
         if cfg.recipe == "linux-soc-ssh" and cfg.ssh:
-            uart = UartClient(cfg.serial, port_resolver=lambda: resolve_serial_port(cfg),
-                              event_sink=event_sink, board_id=cfg.board, session_id=self.events.session_id)
+            uart = (UartClient(cfg.serial, port_resolver=lambda: resolve_serial_port(cfg),
+                               event_sink=event_sink, board_id=cfg.board, session_id=self.events.session_id)
+                    if cfg.serial else None)
             known_hosts = cfg.ssh.known_hosts or cfg.root / ".gnd" / f"known_hosts_{board_id}"
             device = SshAdapter.from_config(cfg.ssh.model_copy(update={"known_hosts": known_hosts}), uart,
-                                             artifact_root=self.artifacts,
+                                             artifact_root=self.artifacts, defer_uart=True,
                                              uart_init_cols=cfg.uart_init_cols,
                                              event_sink=lambda operation_id, event_type, direction, data:
                                              self.events.emit(operation_id=operation_id, channel="ssh",
                                                               direction=direction, event_type=event_type, data=data,
                                                               board_id=cfg.board))
-        elif cfg.recipe == "linux-soc-uart":
+        elif cfg.recipe.startswith("linux-soc") and cfg.serial:
             device = UartOnlySession(cfg, event_sink=event_sink)
-        elif cfg.recipe in MCU_RECIPES and cfg.probe:
+        elif cfg.recipe in MCU_RECIPES:
             device = BoardSession(cfg)
             device.uart.event_sink = event_sink
         else:
             raise ValueError(f"{cfg.recipe} requires a configured runnable backend")
-        self.claimed_ports[cfg.serial.port.casefold()] = board_id
-        if cfg.probe:
+        if cfg.board == self.cfg.board and getattr(device, "uart", None) is not None:
+            device.uart.mirror = self.primary.uart.mirror
+        if isinstance(device, SshAdapter):
+            device.config = cfg
+        if cfg.recipe in MCU_RECIPES and cfg.probe:
             self.claimed_probes[cfg.probe.uid.casefold()] = board_id
         return device
 
+    def claim_uart(self, board_id):
+        key = self.cfg.for_board(board_id).serial.port.casefold()
+        if self.claimed_ports.setdefault(key, board_id) != board_id:
+            raise ValueError("configured UART is already bound to another board")
+
+    def drop_uart_claim(self, board_id):
+        key = self.cfg.for_board(board_id).serial.port.casefold()
+        if self.claimed_ports.get(key) == board_id:
+            del self.claimed_ports[key]
+
+    async def prepare(self, board_id, device, channels):
+        cfg = self.cfg.for_board(board_id)
+        if "ssh" in channels and not isinstance(device, SshAdapter):
+            raise ValueError("SSH not configured")
+        if "swd" in channels and not cfg.probe:
+            raise ValueError("SWD not configured")
+        if "uart" not in channels:
+            return
+        if not cfg.serial:
+            raise ValueError("UART not configured")
+        if board_id in self.released:
+            raise ValueError("UART released, use uart acquire first")
+        self.claim_uart(board_id)
+        try:
+            if hasattr(device, "ensure_uart"):
+                await device.ensure_uart()
+        except Exception as exc:
+            self.drop_uart_claim(board_id)
+            self.uart_errors[board_id] = str(exc)
+            raise
+        self.uart_errors.pop(board_id, None)
+
     @asynccontextmanager
-    async def device(self, board_id):
-        if board_id == self.cfg.board and self.primary_mcu:
-            await self.primary.start()
-            yield self.primary
-        else:
-            async with self.pool.lease(board_id) as device:
-                yield device
+    async def device(self, board_id, channels=()):
+        self.active_channels[board_id] = channels
+        try:
+            if board_id == self.cfg.board and self.primary_mcu:
+                await self.prepare(board_id, self.primary, channels)
+                yield self.primary
+            else:
+                cfg = self.cfg.for_board(board_id)
+                lazy = not (cfg.recipe == "linux-soc-ssh" and cfg.ssh)
+                async with self.pool.lease(board_id, lazy=lazy) as device:
+                    await self.prepare(board_id, device, channels)
+                    yield device
+        finally:
+            self.active_channels.pop(board_id, None)
 
     async def discover(self, *, probe=False, check_ssh=False):
         verified = ()
         occupied_ports = self.claimed_ports.copy()
-        if isinstance(self.primary, BoardSession):
+        if isinstance(self.primary, BoardSession) and self.cfg.serial:
             occupied_ports.pop(self.cfg.serial.port.casefold(), None)
             if self.primary.uart.connection is not None and self.primary.uart.active_port:
                 occupied_ports[self.primary.uart.active_port.casefold()] = self.cfg.board
-        if isinstance(self.primary, BoardSession) and await self.primary.probe_healthy():
+        if isinstance(self.primary, BoardSession) and self.cfg.probe and await self.primary.probe_healthy():
             verified = (self.primary.config.probe.uid,)
-        return await asyncio.to_thread(
+        topology = await asyncio.to_thread(
             scan, self.cfg, probe=probe, check_ssh=check_ssh,
             occupied_serial_ports=occupied_ports, leased_probe_uids=self.claimed_probes,
             swd_verified_probe_uids=verified,
         )
+
+        self.discovered = topology["boards"]
+        return topology
 
     async def inspect(self, board_id=None, recipe=None):
         cfg = self.cfg.for_board(board_id)
         topology = await self.discover()
         gate = fact_gate(cfg, recipe, discovery=topology)
         checks = None
-        if (recipe or cfg.recipe) == "mcu-cortex-m" and cfg.board == self.cfg.board:
+        if (recipe or cfg.recipe) == "mcu-cortex-m" and cfg.board == self.cfg.board and cfg.probe and cfg.serial:
             checks = await asyncio.to_thread(doctor, cfg, self.primary.recorder,
                                              uart_status=self.primary.uart.connection is not None,
                                              probe_status=topology["boards"][cfg.board].get("swd_verified", False))
-        return {"board_id": cfg.board, "topology": topology, "gate": gate, "doctor": checks}
+        return {"board_id": cfg.board, "topology": topology, "gate": gate, "doctor": checks,
+                "snapshot": self.status_summary(cfg.board)}
 
     def _source(self, name, *, directory=True):
         path = (self.cfg.root / name).resolve(strict=True)
@@ -215,14 +255,16 @@ class AgentBench:
             artifact = self.artifacts / cfg.board / uuid4().hex / source.stem
             if cfg.ssh.cross_compiler is None:
                 raise ValueError("configure the Linux cross compiler")
-            await cross_build(cfg.ssh.cross_compiler, source, artifact)
-            return await device.deploy(artifact)
+            timeout = data.get("timeout_s") or cfg.runtime.max_operation_timeout_s
+            await cross_build(cfg.ssh.cross_compiler, source, artifact, timeout=timeout)
+            return await device.deploy(artifact, timeout=timeout)
         return await device.policy.deploy(self, cfg, device, data)
 
     async def _interact(self, device, data):
-        steps, batch = parse_steps(data)
-        prompt = getattr(device.config, "shell_prompt", None)
-        if prompt is None and getattr(device.config, "recipe", "").startswith("linux-soc"):
+        steps, batch = parse_steps(data, self.cfg.runtime.max_operation_timeout_s if hasattr(self, "cfg") else 600)
+        config = getattr(device, "config", None)
+        prompt = getattr(config, "shell_prompt", None)
+        if prompt is None and getattr(config, "recipe", "").startswith("linux-soc"):
             prompt = "__gnd_default_shell_prompt__"
         if prompt is not None:
             steps = [step.model_copy(update={"wait_pattern": prompt})
@@ -256,7 +298,7 @@ class AgentBench:
             else:
                 result = await self._uart_window(device.uart, step.command, step.wait_pattern,
                                                  step.timeout, getattr(device, "protocol", None),
-                                                 echo=getattr(device.config, "uart_echo", None))
+                                                 echo=getattr(getattr(device, "config", None), "uart_echo", None))
             observations.append(result)
             if result.get("ok") is False or result.get("returncode", 0) != 0:
                 break
@@ -364,7 +406,7 @@ class AgentBench:
     async def _diagnose(self, device, data):
         mode = data["mode"]
         if mode == "system_health" and isinstance(device, SshAdapter):
-            return await device.system_health()
+            return await device.run("system_health", operation_id=data.get("operation_id"))
         if not isinstance(device, BoardSession):
             raise ValueError("diagnostic mode unavailable for this board")
         if mode == "map_summary":
@@ -414,17 +456,29 @@ class AgentBench:
     async def dispatch(self, route, data):
         cfg = self.cfg.for_board(data.get("board_id"))
         operation_id = data.get("operation_id") or uuid4().hex
-        self.events.emit(operation_id=operation_id, channel="agent", direction="in",
+        self.events.emit(board_id=cfg.board, operation_id=operation_id, channel="agent", direction="in",
                          event_type="agent_request", data={"route": route, "board_id": cfg.board})
         if route == "inspect_bench":
             result = await self.inspect(cfg.board, data.get("recipe"))
-            self.events.emit(operation_id=operation_id, channel="system", direction="meta",
-                             event_type="command_completed", data={"route": route, "ok": True})
             return result
-        gate = fact_gate(cfg)
+        if route == "interact_and_watch":
+            steps, _ = parse_steps(data, cfg.runtime.max_operation_timeout_s)
+            channels = {"swd" if step.channel == "swd_mailbox" else step.channel for step in steps}
+        elif route == "api/v1/uart/script":
+            channels = {"uart"}
+        elif route == "recover":
+            channels = {"swd", "uart"}
+        elif cfg.recipe.startswith("linux-soc"):
+            channels = {"ssh"}
+        else:
+            channels = {"swd"}
+            if route == "build_and_deploy" and cfg.serial:
+                channels.add("uart")
+        mode = "build" if route == "build_and_deploy" else "readonly" if route == "interact_and_watch" else "runtime"
+        gate = fact_gate(cfg, mode=mode, channels=channels)
         if not gate["ok"]:
             return gate
-        async with self.device(cfg.board) as device:
+        async with self.device(cfg.board, channels) as device:
             if hasattr(device.uart, "set_operation"):
                 device.uart.set_operation(operation_id)
             try:

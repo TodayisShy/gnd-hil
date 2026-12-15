@@ -21,9 +21,28 @@ gnd --config .\bench\config.yaml daemon start
 gnd --config .\bench\config.yaml watch --board linux-board-01
 ```
 
-Linux SSH boards can use `transfer_mode: scp` or `transfer_mode: nfs`. NFS pushes
-copy to a temporary file and atomically replace the destination. The SCP path
-uses the configured SSH host key file and long operation timeout.
+Use `gnd --config .\bench\config.yaml facts check` for offline checks. Repeating
+`init` refuses to replace either configuration file unless you pass `--force`.
+Omit `serial` for SSH-only operation. Set `ssh.host` for direct connections
+(the host overrides any alias and bypasses SSH config), or use only `ssh.alias`
+to resolve the destination through local OpenSSH settings. Check `effective_target`
+after discovery or execution. Restart the daemon after changing the configuration.
+
+```powershell
+$env:GND_CONFIG = ".\bench\config.yaml"
+gnd push .\model.bin models/model.bin --board linux-board-01 --timeout-s 300
+gnd pull results/report.csv .\report.csv --board linux-board-01
+```
+
+Relative remote paths use `ssh.remote_root` for SCP or the host mount
+`ssh.nfs_root` for `ssh.transfer_mode: nfs`. Both directions stage the file beside
+its destination before replacing it. The default operation ceiling is 600 seconds
+(`runtime.max_operation_timeout_s`), with 10 seconds of IPC margin (`runtime.ipc_margin_s`).
+
+`gnd daemon status` shows each board's link, lease and health separately.
+Verification becomes stale after 60 seconds. Polling status performs no hardware
+operations. The daemon checks for snapshot changes every 100 ms. If IPC fails,
+a cached snapshot is marked `cached` and cannot confirm a running daemon.
 
 ## External MCU firmware and policy plugins
 

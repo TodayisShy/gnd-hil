@@ -7,6 +7,10 @@ import os
 import re
 import shlex
 import subprocess
+import time
+from datetime import datetime, timezone
+from gnd.transport.target import effective_target, options
+from gnd.daemon.locks import finish_in_thread
 from collections.abc import Sequence
 from contextlib import suppress
 from enum import StrEnum
@@ -245,17 +249,23 @@ class SshAdapter:
     """OpenSSH operations for one configured Linux board, with continuous UART RX."""
 
     def __init__(
-        self, alias: str, uart: UartClient, *,
+        self, alias: str, uart: UartClient | None = None, *,
         known_hosts: Path | None = None, remote_root: str = "/tmp/gnd-hil",
         artifact_root: Path | None = None, multiplex: bool | None = None,
         connect_timeout_s: float = 3, runner: ProcessRunner = run_process,
         event_sink=None, transfer_mode: str = "scp", nfs_root: Path | None = None,
-        uart_init_cols: int | None = None,
+        uart_init_cols: int | None = None, endpoint: SSHConfig | None = None, defer_uart=False,
     ):
-        if not _ALIAS.fullmatch(alias) or alias.isdecimal():
+        if endpoint is None and (not _ALIAS.fullmatch(alias) or alias.isdecimal()):
             raise ValueError("SSH target must be a configured alias")
         _validate_timeout(connect_timeout_s)
         self.alias = alias
+        self.endpoint = endpoint
+        self.target_args = options(endpoint) if endpoint else []
+        self.effective_target = effective_target(endpoint) if endpoint and endpoint.host else None
+        self.ssh_error = self.ssh_verified_at = None
+        self.defer_uart = defer_uart
+        self.uart_released = False
         self.uart = uart
         self.remote_root = _remote_path(remote_root)
         if not self.remote_root.is_absolute():
@@ -284,10 +294,10 @@ class SshAdapter:
         self._io_lock = asyncio.Lock()
 
     @classmethod
-    def from_config(cls, config: SSHConfig, uart: UartClient, **kwargs) -> SshAdapter:
+    def from_config(cls, config: SSHConfig, uart: UartClient | None = None, **kwargs) -> SshAdapter:
         uart_init_cols = kwargs.pop("uart_init_cols", None)
         return cls(
-            config.alias, uart, known_hosts=config.known_hosts,
+            config.host or config.alias, uart, endpoint=config, known_hosts=config.known_hosts,
             remote_root=config.remote_root, multiplex=config.multiplex,
             connect_timeout_s=config.connect_timeout_s,
             transfer_mode=config.transfer_mode, nfs_root=config.nfs_root,
@@ -306,24 +316,22 @@ class SshAdapter:
         else:
             options.append(_ssh_path_option("ControlPath", Path(self._socket_dir.name) / "c"))
             options.append("ControlPersist=60")
-        return [executable, *(arg for option in options for arg in ("-o", option))]
+        return [executable, *self.target_args, *(arg for option in options for arg in ("-o", option))]
 
     async def start(self) -> None:
         async with self._io_lock:
             if self._started:
                 return
-            self._boot_cursor = self.uart.ring.cursor
-            self._generation = self.uart.disconnections
+            self._boot_cursor = self.uart.ring.cursor if self.uart else 0
+            self._generation = self.uart.disconnections if self.uart else 0
             self._boot_state = LinuxBootState.UNKNOWN
             try:
                 if self.multiplex:
                     self._socket_dir = TemporaryDirectory(prefix="gnd-ssh-")
                     # Validate before taking ownership of the UART.
                     self._argv("ssh")
-                await self.uart.start()
-                if self.uart_init_cols:
-                    with suppress(OSError, RuntimeError):
-                        await self.uart.write(f"stty cols {self.uart_init_cols}\n".encode("ascii"))
+                if self.uart and not self.defer_uart:
+                    await self.ensure_uart()
             except BaseException:
                 if self._socket_dir is not None:
                     self._socket_dir.cleanup()
@@ -346,17 +354,46 @@ class SshAdapter:
                     self._socket_dir = None
                     self._master_attempted = self._started = False
                     self._ssh_ok = None
-                    await self.uart.close()
+                    if self.uart:
+                        await self.uart.close()
+
+    async def ensure_uart(self):
+        if self.uart is None or self.uart_released:
+            raise ValueError("UART not configured or released")
+        if self.uart.connection is None:
+            await self.uart.start()
+            if self.uart_init_cols:
+                with suppress(OSError, RuntimeError):
+                    await self.uart.write(f"stty cols {self.uart_init_cols}\n".encode("ascii"))
 
     async def release_uart(self):
         async with self._io_lock:
             await self.uart.close()
+            self.uart_released = True
             return self.status()
 
     async def acquire_uart(self):
         async with self._io_lock:
             await self.uart.start()
+            self.uart_released = False
             return self.status()
+
+    async def _resolve(self):
+        if self.endpoint and not self.endpoint.host:
+            target = await asyncio.to_thread(effective_target, self.endpoint)
+            if self._master_attempted and self.effective_target != target:
+                # An existing multiplex socket still points to the previous destination.
+                raise RuntimeError("SSH alias changed during a session. Restart the daemon to reconnect.")
+            self.effective_target = target
+
+    def _record_link(self, result):
+        if result.returncode == 255:
+            self._ssh_ok = False
+            self.ssh_error = result.stderr.strip()[:512] or "SSH connection failed"
+        else:
+            self._ssh_ok = True
+            self.ssh_error = None
+            self.ssh_verified_at = datetime.now(timezone.utc).isoformat()
 
     async def _start_master(self, timeout: float) -> subprocess.CompletedProcess[str] | None:
         if self._socket_dir is None:
@@ -395,7 +432,9 @@ class SshAdapter:
             return bytes(byte for _, _, byte in rows), False
         return bytes(byte for _, _, byte in rows), True
 
-    def _capture(self, start: int, generation: int, connected: bool) -> dict:
+    def _capture(self, start: int, generation: int, connected: bool) -> dict | None:
+        if self.uart is None:
+            return None
         data, complete = self._window(start, generation)
         return {
             "start_cursor": start, "end_cursor": self.uart.ring.cursor,
@@ -413,11 +452,15 @@ class SshAdapter:
             self._boot_cursor = max(self._boot_cursor, cursor)
             self._boot_state = LinuxBootState.UNKNOWN
 
-    def status(self) -> dict:
-        self._sync_generation()
-        cursor = self.uart.ring.cursor
-        generation = self.uart.disconnections
-        if self._started and self.uart.connection is not None:
+    def snapshot_status(self) -> dict:
+        return self.status(refresh_boot=False)
+
+    def status(self, *, refresh_boot=True) -> dict:
+        cursor, generation = 0, 0
+        if self.uart:
+            self._sync_generation()
+            cursor, generation = self.uart.ring.cursor, self.uart.disconnections
+        if refresh_boot and self._started and self.uart and self.uart.connection is not None:
             data, _ = self._window(self._boot_cursor, generation)
             state = classify_linux_uart(data)
             if state != LinuxBootState.UNKNOWN:
@@ -425,8 +468,11 @@ class SshAdapter:
         return {
             "alias": self.alias, "ssh_ok": self._ssh_ok,
             "multiplex": self.multiplex, "cursor": cursor,
-            "uart_connected": self.uart.connection is not None,
+            "effective_target": self.effective_target, "ssh_last_error": self.ssh_error,
+            "ssh_verified_at": self.ssh_verified_at, "uart_released": self.uart_released,
+            "uart_connected": bool(self.uart and self.uart.connection is not None),
             "uart_port": getattr(self.uart, "active_port", None),
+            "uart_verified_at": getattr(self.uart, "last_verified_at", None),
             "uart_last_error": getattr(self.uart, "last_error", None),
             "uart_disconnections": generation, "boot_state": self._boot_state.value,
         }
@@ -437,6 +483,8 @@ class SshAdapter:
 
     def _uart_mark(self) -> tuple[int, int, bool]:
         self._require_started()
+        if not self.uart:
+            return 0, 0, False
         self._sync_generation()
         return self.uart.ring.cursor, self.uart.disconnections, self.uart.connection is not None
 
@@ -452,6 +500,7 @@ class SshAdapter:
             raise ValueError(f"unsupported Linux operation: {operation!r}")
         _validate_timeout(timeout)
         async with self._io_lock:
+            started = time.monotonic()
             mark = self._uart_mark()
             operation_id = operation_id or uuid4().hex
             self._emit_event(operation_id, "ssh_operation", "meta", {"operation": operation})
@@ -462,20 +511,27 @@ class SshAdapter:
                     "chunk": chunk.decode("utf-8", errors="replace"), "bytes": len(chunk),
                 })
 
+            previous = self._ssh_ok
             try:
                 async with asyncio.timeout(timeout):
+                    await self._resolve()
                     result = await self._execute(_OPERATIONS[operation], timeout, stream_sink=stream_sink)
-            except (OSError, TimeoutError) as exc:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self._ssh_ok = False
-                self._emit_event(operation_id, "transport_error", "meta", {"error": str(exc)})
+                self.ssh_error = str(exc) or "SSH execution timeout"
                 result = subprocess.CompletedProcess(
                     (), 124 if isinstance(exc, TimeoutError) else 127,
                     "", str(exc) or "SSH command timed out",
                 )
             else:
-                self._ssh_ok = result.returncode == 0
+                self._record_link(result)
+            if self._ssh_ok is False:
+                self._emit_event(operation_id, "transport_error", "meta",
+                                 {"error": self.ssh_error, "disconnected": previous is not False})
+            elif previous is False:
+                self._emit_event(operation_id, "transport_reconnected", "meta", {})
             self._emit_event(operation_id, "command_completed", "meta", {
-                "returncode": result.returncode, "elapsed_s": None,
+                "returncode": result.returncode, "elapsed_s": time.monotonic() - started,
             })
             return {
                 **self.status(), "operation": operation, "returncode": result.returncode,
@@ -486,21 +542,69 @@ class SshAdapter:
     async def system_health(self, *, timeout: float = 10) -> dict:
         return await self.run("system_health", timeout=timeout)
 
-    async def push_file(self, local_path: Path, remote_path: str, *, timeout: float = 600,
-                        operation_id: str | None = None) -> dict:
-        local = local_path.resolve(strict=True)
-        operation_id = operation_id or uuid4().hex
-        if self.transfer_mode == "nfs" and self.nfs_root is not None:
-            return NfsFileTransfer(self.nfs_root, event_sink=lambda event: self._emit_event(
-                operation_id, event["event_type"], "meta", event["data"]
-            )).push(local, remote_path, operation_id=operation_id)
-        destination = _remote_path(remote_path)
-        started = time.perf_counter()
-        result = await self.runner([*self._argv("scp"), "-B", "--", str(local),
-                                    f"{self.alias}:{self.remote_root / destination}"], timeout=timeout)
-        _check(result, "SCP")
-        return {"mode": "scp", "bytes": local.stat().st_size, "destination": remote_path,
-                "elapsed_s": round(time.perf_counter() - started, 3)}
+    async def push_file(self, local_path, remote_path, *, timeout=600, operation_id=None):
+        return await self._transfer("push", local_path, remote_path, timeout, operation_id)
+
+    async def pull_file(self, remote_path, local_path, *, timeout=600, operation_id=None):
+        return await self._transfer("pull", local_path, remote_path, timeout, operation_id)
+
+    def _scp_target(self, path):
+        host = f"[{self.alias}]" if ":" in self.alias else self.alias
+        return f"{host}:{path}"
+
+    async def _transfer(self, direction, local_path, remote, timeout, operation_id):
+        _validate_timeout(timeout)
+        op = operation_id or uuid4().hex
+        local = Path(local_path).absolute()
+        started = time.monotonic()
+        info = {"direction": direction, "mode": self.transfer_mode, "remote_path": remote, "bytes": None}
+        temp = local.parent / f".gnd-{uuid4().hex}"
+        previous = self._ssh_ok
+        try:
+            async with asyncio.timeout(timeout), self._io_lock:
+                if direction == "push":
+                    with suppress(OSError):
+                        info["bytes"] = local.stat().st_size
+                self._emit_event(op, "file_transfer", "meta", info.copy())
+                if direction == "push" and not local.is_file():
+                    raise FileNotFoundError("local source must be a regular file")
+                if self.transfer_mode == "nfs":
+                    nfs = NfsFileTransfer(self.nfs_root)
+                    args = (local, remote) if direction == "push" else (remote, local)
+                    result = await finish_in_thread(getattr(nfs, direction), *args, operation_id=op,
+                                                    deadline=started + timeout)
+                    info.update(result)
+                else:
+                    path = self.remote_root / _remote_path(remote)
+                    if path == self.remote_root or not path.is_relative_to(self.remote_root):
+                        raise ValueError("remote path must be under remote_root")
+                    await self._resolve()
+                    if direction == "push":
+                        await self._publish(local, path, timeout)
+                    else:
+                        local.parent.mkdir(parents=True, exist_ok=True)
+                        result = await self.runner([*self._argv("scp"), "-B", "--",
+                                                    self._scp_target(path), str(temp)], timeout=timeout)
+                        if result.returncode == 255:
+                            self._record_link(result)
+                        _check(result, "SCP pull")
+                        info["bytes"] = temp.stat().st_size
+                        os.replace(temp, local)
+                        self._record_link(result)
+        except BaseException as exc:
+            if direction == "pull":
+                temp.unlink(missing_ok=True)
+            self._emit_event(op, "transport_error", "meta", {
+                **info, "elapsed_s": time.monotonic() - started, "error": str(exc) or type(exc).__name__,
+                "disconnected": previous is not False and self._ssh_ok is False,
+            })
+            raise
+        if previous is False and self._ssh_ok is True:
+            self._emit_event(op, "transport_reconnected", "meta", {})
+        info.update(atomic=True, elapsed_s=time.monotonic() - started,
+                    destination=remote if direction == "push" else str(local))
+        self._emit_event(op, "command_completed", "meta", info)
+        return info
 
     async def deploy(
         self, local_path: Path, remote_path: str | None = None, *, timeout: float = 60,
@@ -518,32 +622,31 @@ class SshAdapter:
         destination = self.remote_root / destination
         if destination == self.remote_root or not destination.is_relative_to(self.remote_root):
             raise ValueError("remote destination must be below the configured remote root")
-        parent = destination.parent.as_posix()
-        staged = (destination.parent / f".gnd-{uuid4().hex}").as_posix()
-        async with self._io_lock:
+        async with self._io_lock, asyncio.timeout(timeout):
             mark = self._uart_mark()
-            copy_attempted = False
-            try:
-                async with asyncio.timeout(timeout):
-                    _check(await self._execute(
-                        ("mkdir", "-p", "-m", "700", "--", parent), timeout,
-                    ), "remote mkdir")
-                    copy_attempted = True
-                    _check(await self.runner(
-                        [*self._argv("scp"), "-B", "--", str(local), f"{self.alias}:{staged}"],
-                        timeout=timeout,
-                    ), "SCP")
-                    _check(await self._execute(
-                        ("mv", "-fT", "--", staged, destination.as_posix()), timeout,
-                    ), "remote publish")
-            except BaseException:
-                self._ssh_ok = False
-                if copy_attempted:
-                    with suppress(OSError, RuntimeError, TimeoutError):
-                        await self._execute(("rm", "-f", "--", staged), min(timeout, 3))
-                raise
-            self._ssh_ok = True
-            return {
-                **self.status(), "destination": destination.as_posix(),
-                "uart": self._capture(*mark),
-            }
+            await self._resolve()
+            await self._publish(local, destination, timeout)
+            return {**self.status(), "destination": destination.as_posix(), "uart": self._capture(*mark)}
+
+    async def _publish(self, local, destination, timeout):
+        parent = destination.parent.as_posix()
+        staged = destination.parent / f".gnd-{uuid4().hex}"
+        copied = False
+        try:
+            result = await self._execute(("mkdir", "-p", "-m", "700", "--", parent), timeout)
+            self._record_link(result)
+            _check(result, "remote mkdir")
+            copied = True
+            result = await self.runner([*self._argv("scp"), "-B", "--", str(local),
+                                        self._scp_target(staged)], timeout=timeout)
+            if result.returncode == 255:
+                self._record_link(result)
+            _check(result, "SCP")
+            result = await self._execute(("mv", "-fT", "--", str(staged), str(destination)), timeout)
+            self._record_link(result)
+            _check(result, "remote publish")
+        except BaseException:
+            if copied:
+                with suppress(OSError, RuntimeError, TimeoutError):
+                    await self._execute(("rm", "-f", "--", str(staged)), min(timeout, 3))
+            raise

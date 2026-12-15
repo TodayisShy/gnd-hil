@@ -31,7 +31,7 @@ class TransportPool(Generic[T]):
         self._closing: asyncio.Task[None] | None = None
 
     @asynccontextmanager
-    async def lease(self, board_id: str) -> AsyncIterator[T]:
+    async def lease(self, board_id: str, *, lazy=False) -> AsyncIterator[T]:
         if self._closing is not None:
             raise RuntimeError("transport pool is closed")
         try:
@@ -44,7 +44,8 @@ class TransportPool(Generic[T]):
             if board.transport is None:
                 candidate = board.factory()
                 try:
-                    await candidate.start()
+                    if not lazy:
+                        await candidate.start()
                 except BaseException as exc:
                     board.last_error = f"{type(exc).__name__}: {exc}"
                     with suppress(Exception):
@@ -61,7 +62,7 @@ class TransportPool(Generic[T]):
             details = {}
             has_status = False
             if transport is not None:
-                status = getattr(transport, "status", None)
+                status = getattr(transport, "snapshot_status", None) or getattr(transport, "status", None)
                 if callable(status):
                     try:
                         details = dict(status())
@@ -74,9 +75,10 @@ class TransportPool(Generic[T]):
                 connected = getattr(transport, "connection", None) is not None
                 state = "connected" if connected else "unknown"
             else:
-                state = "connected" if connected else ("disconnected" if last_error else "released")
+                state = "connected" if connected else ("disconnected" if last_error else "unknown")
             ssh_ok = details.get("ssh_ok")
             result[board_id] = {
+                **details,
                 "board_id": board_id,
                 "status": state,
                 "port": details.get("uart_port") or details.get("port"),
@@ -91,8 +93,7 @@ class TransportPool(Generic[T]):
     async def _close_board(self, board: _Board[T]) -> None:
         async with board.lock:
             if board.transport is not None:
-                transport, board.transport = board.transport, None
-                await transport.close()
+                await board.transport.close()
 
     async def _close(self) -> None:
         outcomes = await asyncio.gather(

@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_event_watch_iter_events_uses_bearer_and_surfaces_401(tmp_path):
     from gnd.daemon.watch import iter_events
 
-    cfg = load_config(ROOT / "config.yaml")
+    cfg = load_config(ROOT / "config.example.yaml")
+    cfg._root = tmp_path
     with socket.socket() as ipc, socket.socket() as mirror, socket.socket() as events:
         ipc.bind(("127.0.0.1", 0))
         mirror.bind(("127.0.0.1", 0))
@@ -43,6 +44,9 @@ def test_event_watch_iter_events_uses_bearer_and_surfaces_401(tmp_path):
         def status(self):
             return {"session_id": self.id, "uart_connected": False}
 
+        async def release_uart(self):
+            return self.status()
+
     async def scenario():
         fixture = Fixture()
         ready = asyncio.Event()
@@ -53,7 +57,10 @@ def test_event_watch_iter_events_uses_bearer_and_surfaces_401(tmp_path):
             stream = iter_events("127.0.0.1", cfg.runtime.event_port, token, board_id=cfg.board)
             pending = asyncio.create_task(asyncio.to_thread(next, stream))
             await asyncio.sleep(0.05)
-            await asyncio.to_thread(request, cfg, "status")
+            for _ in range(3):
+                status = (await asyncio.to_thread(request, cfg, "status"))["data"]
+                assert status["events"]["sequence"] == 0
+            await asyncio.to_thread(request, cfg, "release_uart")
             event = await asyncio.wait_for(pending, 2)
             assert event["event_type"] == "agent_request"
             with pytest.raises(PermissionError):
@@ -213,7 +220,8 @@ def test_linux_status_tracks_fake_uart_release_and_reacquire(tmp_path, monkeypat
         try:
             await asyncio.wait_for(ready.wait(), 3)
             initial = (await asyncio.to_thread(request, cfg, "status"))["data"]
-            assert initial["boards"][cfg.board]["status"] == "released"
+            assert initial["boards"][cfg.board]["status"] != "released"
+            assert initial["boards"][cfg.board]["interfaces"]["uart"]["lease"] == "idle"
             release = asyncio.create_task(asyncio.to_thread(
                 request, cfg, "release_uart", board_id=cfg.board))
             assert await asyncio.to_thread(fake.release_started.wait, 3)
@@ -228,6 +236,13 @@ def test_linux_status_tracks_fake_uart_release_and_reacquire(tmp_path, monkeypat
             connected = (await asyncio.to_thread(request, cfg, "status"))["data"]
             assert connected["boards"][cfg.board]["status"] == "connected"
             assert connected["boards"][cfg.board]["port"] == "FAKE-UART"
+            assert connected["boards"][cfg.board]["interfaces"]["uart"]["link"] == "connected"
+            for _ in range(50):
+                state = json.loads((cfg.state_dir / "daemon-status.json").read_text(encoding="utf8"))
+                if state["uart_connected"]:
+                    break
+                await asyncio.sleep(0.02)
+            assert state["uart_connected"] and state["status"] == "running"
             await asyncio.to_thread(request, cfg, "stop")
             await asyncio.wait_for(daemon, 3)
             persisted = json.loads((cfg.state_dir / "daemon-status.json").read_text(encoding="utf-8"))
